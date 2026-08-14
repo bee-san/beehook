@@ -1,0 +1,26 @@
+# scratch from document revision passes
+plans/.revision/
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# build output
+build/
+dist/
+
+# logs and local state
+*.log
+*.pid
+
+# captured audio clips and session scratch (see plans/beehook.md Part 7)
+clips/
+sessions/
+
+# never commit game binaries, memory dumps, or charset tables lifted from a game
+*.exe
+*.dll
+*.dmp

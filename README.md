@@ -1,0 +1,67 @@
+# beehook
+
+An OCRless text hooker for Windows visual novels.
+
+"OCRless" means every character comes from a real value in the game's own address space — a
+function argument, an engine string buffer, or an already-laid-out glyph array — and never from a
+screenshot. The text is therefore exact rather than recognised, it is available before the frame
+is drawn, and it costs no OCR engine, no API key, and no GPU. Where the engine keeps its own
+post-layout glyph rectangles, beehook emits those too, so an overlay can position words exactly
+over the game's text without OCR at all. Each committed line optionally carries a captured voice
+clip.
+
+**Status: design complete, no code yet.** Everything here is documentation.
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `plans/beehook.md` | The design and build plan. Twelve parts, ~2,700 lines. Start here. |
+| `docs/` | Analyses of the prior art beehook is built from. |
+
+### The prior-art analyses
+
+These were written first, to make building a fourth tool cheap rather than exploratory.
+
+| Document | Subject |
+|---|---|
+| `docs/textractor-architecture.md` | [Textractor](https://github.com/Artikash/Textractor) — DLL injection, prologue patching, the hook-descriptor-as-data idea, the AGTH hook-code grammar, sentence assembly |
+| `docs/building-a-text-hooker.md` | The same material as a build guide: the decisions, the load-bearing mechanisms, and the mistakes that are expensive to discover late |
+| `docs/agent-text-hooker-architecture.md` | [0xDC00/agent](https://github.com/0xDC00/agent) — script-driven Frida hooking, the host/agent split, line-assembly modes, H-code reuse, the WebSocket egress envelope |
+| `docs/mages-ocrless-hook-analysis.md` | [GameSentenceMiner](https://github.com/bpwhelan/GameSentenceMiner)'s OCRless MAGES hook — hash-pinned target identity, hooking after layout, exact text plus per-glyph geometry, host-side re-validation |
+
+## Shape of the design
+
+- **Frida** injects one small JavaScript agent that resolves addresses, installs
+  `Interceptor.attach` hooks, and performs bounds-checked reads. A **Python** host owns
+  everything else. The agent never decodes text — it ships raw bytes plus an encoding label, so
+  no codec, charset table, or control-code walker lives inside the game.
+- A second acquisition path needs no injection at all: for engines that keep their glyph state in
+  known arrays, the host reads them directly with `ReadProcessMemory`.
+- **Profiles are data.** One directory per game holding a `profile.toml` that declares target
+  identity, a SHA-256 build pin, hook descriptors, encoding, and line-assembly policy. Identity
+  is fail-closed: hash the executable, resolve exactly one profile or refuse.
+- **AGTH/Textractor H-codes** are parsed host-side into the same internal descriptor a profile
+  declares, so the tool works on games nobody has written a profile for.
+- Egress is 0xDC00/agent's WebSocket envelope, unchanged, so existing consumers work without
+  modification, plus one additive object for beehook's own fields.
+
+First target: **MAGES STEINS;GATE** (Steam, 32-bit), which the GameSentenceMiner analysis already
+documents down to signatures, data RVAs, and control-code semantics.
+
+## Scope, deliberately
+
+Windows PC visual novels. Not emulators, not Unity or Unreal, not browser-engine games, not
+Android. That is what removes trap breakpoints, an exception handler, JIT block hooking, and a
+managed-runtime reflection layer from the design — the single largest simplification in it.
+
+This is process-local instrumentation of software on your own machine, for translation,
+accessibility, and language learning. It is not built for and should not be pointed at
+anti-cheat-protected or multiplayer titles.
+
+## Attribution
+
+The four analysed projects are credited above and linked. Textractor and 0xDC00/agent's script
+corpus are GPL; the design documents here describe their mechanisms so beehook can be implemented
+from the description rather than from their source. Any charset or glyph table added later carries
+its upstream licence and must ship the corresponding notice alongside it.
