@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "beehook"
+version = "0.1.0"
+description = "OCRless text hooker for Windows PC visual novels — host-side core"
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "bee-san" }]
+# NOTE: beehook has no LICENSE at this revision (see docs/coordinate-contract.md,
+# decision gates). License intentionally unset until the repository resolves it.
+dependencies = []
+
+[project.optional-dependencies]
+# frida-python is a runtime dependency only for the Windows acquisition path
+# (Cards 2 and 5). The platform-neutral core in this card imports it nowhere,
+# so it stays optional and Linux CI installs without it.
+frida = ["frida>=16"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+beehook = "beehook.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/beehook"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
