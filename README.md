@@ -17,7 +17,7 @@ clip.
 | Path | What it is |
 |---|---|
 | `plans/beehook.md` | The design and build plan. Twelve parts, ~2,700 lines. Start here. |
-| `docs/` | Analyses of the prior art beehook is built from. |
+| `docs/` | Prior-art analyses plus the pinned coordinate contract and fixtures. |
 
 ### The prior-art analyses
 
@@ -29,6 +29,7 @@ These were written first, to make building a fourth tool cheap rather than explo
 | `docs/building-a-text-hooker.md` | The same material as a build guide: the decisions, the load-bearing mechanisms, and the mistakes that are expensive to discover late |
 | `docs/agent-text-hooker-architecture.md` | [0xDC00/agent](https://github.com/0xDC00/agent) — script-driven Frida hooking, the host/agent split, line-assembly modes, H-code reuse, the WebSocket egress envelope |
 | `docs/mages-ocrless-hook-analysis.md` | [GameSentenceMiner](https://github.com/bpwhelan/GameSentenceMiner)'s OCRless MAGES hook — hash-pinned target identity, hooking after layout, exact text plus per-glyph geometry, host-side re-validation |
+| `docs/coordinate-contract.md` | Pinned OwOCR/GSM evidence, exact native and overlay field names, wire placement, provenance boundary, fixtures, and downstream implementation/test plan |
 
 ## Shape of the design
 
@@ -43,8 +44,9 @@ These were written first, to make building a fourth tool cheap rather than explo
   is fail-closed: hash the executable, resolve exactly one profile or refuse.
 - **AGTH/Textractor H-codes** are parsed host-side into the same internal descriptor a profile
   declares, so the tool works on games nobody has written a profile for.
-- Egress is 0xDC00/agent's WebSocket envelope, unchanged, so existing consumers work without
-  modification, plus one additive object for beehook's own fields.
+- Egress preserves 0xDC00/agent's four-field WebSocket prefix. Exact native geometry lives in the
+  additive `beehook` object, while a top-level `dict_from_ocr` compatibility payload lets GSM's
+  existing generic WebSocket listener bypass OCR without modification.
 
 First target: **MAGES STEINS;GATE** (Steam, 32-bit), which the GameSentenceMiner analysis already
 documents down to signatures, data RVAs, and control-code semantics.
@@ -61,7 +63,9 @@ anti-cheat-protected or multiplayer titles.
 
 ## Attribution
 
-The four analysed projects are credited above and linked. Textractor and 0xDC00/agent's script
-corpus are GPL; the design documents here describe their mechanisms so beehook can be implemented
-from the description rather than from their source. Any charset or glyph table added later carries
-its upstream licence and must ship the corresponding notice alongside it.
+The analysed projects are credited above and linked. Textractor and 0xDC00/agent's script corpus
+are GPL, and the pinned OwOCR revision is GPL-3.0; the design documents describe mechanisms and
+compatibility interfaces so beehook can be implemented independently rather than copying their
+source. beehook itself currently has no `LICENSE`; choosing one is a required provenance decision
+before copied code or external contributions are accepted. Any charset or glyph table added later
+carries its upstream licence and must ship the corresponding notice alongside it.
