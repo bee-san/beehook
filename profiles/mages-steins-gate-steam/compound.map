@@ -1,0 +1,6 @@
+# PLACEHOLDER compound map — see NOTICE.md. NOT the full sc3tools 22-entry map.
+# Format: [XXXX]=text or [XXXX-YYYY]=text (one code point -> several characters).
+# Keyed by engine glyph index; decode.py re-keys to the resolved character and
+# applies expansion by character after charset lookup. Empty of real entries here
+# because the placeholder charset ships no PUA slots; the real map has entries
+# such as [E01F]=キタ, [E094]=ｷﾞ, and ranges like [E021-E067]=①.

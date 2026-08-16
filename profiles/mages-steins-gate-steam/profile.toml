@@ -1,0 +1,56 @@
+schema = 1
+id = "mages-steins-gate-steam"
+engine = "mages"
+
+[meta]
+name = "STEINS;GATE (Steam)"
+game_version = ["1.0.0.1"]
+description = "MAGES/SC3 32-bit dialogue; speaker tags and ruby handled (external ReadProcessMemory reader)"
+credits = [
+  "charset from sc3tools (MIT, see NOTICE.md)",
+  "impacto — MAGES format reference",
+]
+known_issues = [
+  "reader path cannot distinguish two identical consecutive lines (arrays unchanged); see EVIDENCE.md",
+  "measurement pass discrimination is a hook argument the reader cannot see; relies on the idle window",
+  "charset.txt ships as a documented placeholder; the full 2895-entry sc3tools table must be dropped in before live use",
+]
+# status stays unverified until `beehook profiles test` produces an evidence
+# block against the pinned build. This build has NOT been validated live on this
+# host — no proprietary STEINS;GATE executable is available here (see EVIDENCE.md).
+status = "unverified"
+
+[target]
+arch = "ia32"
+module = "Game.exe"
+executable_names = ["Game.exe"]
+# SHA-256 recorded in docs/mages-ocrless-hook-analysis.md from the upstream RE
+# handoff (file version 1.0.0.1, Steam app 412830). Treated as an explicit
+# identity pin, NOT independently re-verified on this host. Confirm the installed
+# copy still hashes to this before trusting any fixed RVA the reader dereferences.
+known_sha256 = ["cbbc5dab18edc344d05c01d4d08819fbc0a68a78741956831752986009b69e16"]
+
+[defaults]
+# The reader ships the raw uint16 SC3 code array; the host-side decoder.py turns
+# codes -> Unicode with control/ruby/compound handling (D4/D20).
+encoding = "decoder:decoder.py"
+max_bytes = 4096
+
+# The dialogue code array, addressed as a hash-pinned fixed RVA (legal only with
+# known_sha256). This is the reader's "hook": its call site is the array's own
+# module-relative RVA, so stream identity stays (id, call_site) across both
+# acquisition paths (D9). The count array sits at 0x12F51B4 and the uint16 code
+# array at 0x12F51B8; the reader descriptor carries the pair (see reader.py /
+# EVIDENCE.md). The signature-resolved function hooks land with the Frida path
+# (Card 5 / plan M11) and are declared nowhere here.
+[[hook]]
+id = "dialogue"
+resolve = { mode = "rva", module = "Game.exe", rva = "0x12F51B8" }
+
+[hook.assembly]
+# The reader derives completion from a fingerprint change plus idle: a change
+# starts/restarts the idle timer and the line commits through debounce once the
+# arrays have been stable for idle_ms (plan M6). idle_ms must outlast the
+# engine's own write of one line.
+mode = "debounce"
+idle_ms = 250

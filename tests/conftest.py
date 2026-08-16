@@ -78,6 +78,12 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+# Repo root and the bundled profiles/ directory, anchored to this file so tests
+# pass regardless of the working directory pytest is invoked from.
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PROFILE_ROOT = REPO_ROOT / "profiles"
+
+
 @pytest.fixture
 def profiles_root(tmp_path: Path) -> Path:
     d = tmp_path / "profiles"
