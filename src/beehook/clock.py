@@ -7,6 +7,7 @@ and never depend on wall-clock timing.
 
 from __future__ import annotations
 
+import math
 from typing import Protocol
 
 
@@ -30,14 +31,26 @@ class FakeClock:
     """A manually advanced clock for deterministic tests."""
 
     def __init__(self, start_ms: float = 0.0) -> None:
-        self._now = float(start_ms)
+        self._now = _milliseconds(start_ms, name="start_ms")
 
     def now_ms(self) -> float:
         return self._now
 
     def advance(self, ms: float) -> float:
         """Advance the clock by ``ms`` milliseconds and return the new time."""
-        if ms < 0:
-            raise ValueError("cannot advance a monotonic clock backwards")
-        self._now += float(ms)
+        advanced = self._now + _milliseconds(ms, name="ms")
+        if not math.isfinite(advanced):
+            raise ValueError("clock value must remain finite")
+        self._now = advanced
         return self._now
+
+
+def _milliseconds(value: object, *, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a number")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{name} must be finite")
+    if result < 0:
+        raise ValueError("cannot advance a monotonic clock backwards")
+    return result
