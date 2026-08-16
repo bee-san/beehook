@@ -156,14 +156,13 @@ def validate_hookspec(spec: HookSpec) -> None:
     # --- stream identity / policy ---
     if spec.call_site_policy not in ("any", "allow", "block"):
         raise HookSpecError(f"{hid}: unknown call-site policy {spec.call_site_policy!r}")
-    if spec.call_site_policy in ("allow", "block"):
-        for cs in spec.call_sites:
-            if len(cs) > 64:
-                raise HookSpecError(f"{hid}: call site {cs!r} exceeds 64 chars")
-            if not _CALL_SITE_RE.match(cs):
-                raise HookSpecError(
-                    f"{hid}: call site {cs!r} must be module+0xRVA (no absolute address)"
-                )
+    for cs in spec.call_sites:
+        if len(cs) > 64:
+            raise HookSpecError(f"{hid}: call site {cs!r} exceeds 64 chars")
+        if not _CALL_SITE_RE.match(cs):
+            raise HookSpecError(
+                f"{hid}: call site {cs!r} must be module+0xRVA (no absolute address)"
+            )
 
     # --- filter ---
     if not (0 <= spec.min_chars <= 1000):
