@@ -6,8 +6,11 @@ GSM/OwOCR serialization lives in gsm_compat.py (Card 3), never here.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Literal
+
+from .bounds import BoundsError, require_module_rva
 
 DiagLevel = Literal["info", "warn", "error"]
 
@@ -23,8 +26,37 @@ class StreamId:
     hook_id: str
     call_site: str = ""
 
+    def __post_init__(self) -> None:
+        if not self.hook_id:
+            raise ValueError("hook_id must be non-empty")
+        if self.call_site:
+            try:
+                require_module_rva(self.call_site)
+            except BoundsError as exc:
+                raise ValueError("call_site must be module+0xRVA") from exc
+
     def __str__(self) -> str:  # pragma: no cover - trivial
         return f"{self.hook_id}@{self.call_site}" if self.call_site else self.hook_id
+
+
+@dataclass(frozen=True, slots=True)
+class CapturedEvent:
+    """One validated acquisition event before host-side decoding."""
+
+    stream: StreamId
+    payload: bytes
+    encoding: str
+    captured_at_ms: float
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.payload, bytes):
+            raise TypeError("payload must be bytes")
+        if not self.encoding:
+            raise ValueError("encoding must be non-empty")
+        if not math.isfinite(self.captured_at_ms):
+            raise ValueError("captured_at_ms must be finite")
+        if self.captured_at_ms < 0:
+            raise ValueError("captured_at_ms must be non-negative")
 
 
 @dataclass(frozen=True, slots=True)

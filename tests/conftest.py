@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import textwrap
 from pathlib import Path
 
 import pytest
 
-VALID_HASH = "9f2c" + "a" * 58 + "b4"  # 64 lowercase hex chars
+# A syntactically valid 64-char lowercase-hex SHA-256.
+VALID_HASH = "9f2c" + "a" * 58 + "b4"
 assert len(VALID_HASH) == 64
+OTHER_HASH = "1a2b" + "c" * 58 + "d3"
+assert len(OTHER_HASH) == 64
 
 
 def write_profile(root: Path, profile_id: str, toml_body: str,
@@ -25,16 +29,34 @@ def write_profile(root: Path, profile_id: str, toml_body: str,
 
 
 def minimal_toml(profile_id: str = "pc-example-steam", *, arch: str = "ia32",
-                 exe: str = "Game.exe", known_sha256: list[str] | None = None,
+                 exe: str = "Game.exe", engine: str = "example",
+                 known_sha256: list[str] | None = None,
+                 encoding: str = "cp932",
+                 schema: int = 1,
+                 hook_block: str | None = None,
                  extra: str = "") -> str:
+    """Return a minimal but complete ``profile.toml`` body.
+
+    ``hook_block`` overrides the single default signature hook when provided.
+    ``extra`` is appended verbatim at top level (e.g. a second ``[[hook]]``).
+    """
     hashes = ""
     if known_sha256 is not None:
         joined = ", ".join(f'"{h}"' for h in known_sha256)
         hashes = f"known_sha256 = [{joined}]\n"
+    if hook_block is None:
+        hook_block = f'''
+        [[hook]]
+        id = "dialogue"
+        resolve = {{ mode = "signature", module = "{exe}", pattern = "55 8b ec" }}
+
+        [hook.assembly]
+        mode = "passthrough"
+        '''
     return f'''
-        schema = 1
+        schema = {schema}
         id = "{profile_id}"
-        engine = "example"
+        engine = "{engine}"
 
         [meta]
         name = "Example Game"
@@ -45,17 +67,15 @@ def minimal_toml(profile_id: str = "pc-example-steam", *, arch: str = "ia32",
         executable_names = ["{exe}"]
         {hashes}
         [defaults]
-        encoding = "cp932"
+        encoding = "{encoding}"
         max_bytes = 4096
-
-        [[hook]]
-        id = "dialogue"
-        resolve = {{ mode = "signature", module = "{exe}", pattern = "55 8b ec" }}
-
-        [hook.assembly]
-        mode = "passthrough"
-        {extra}
+        {textwrap.dedent(hook_block)}
+        {textwrap.dedent(extra)}
     '''
+
+
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 @pytest.fixture
@@ -63,3 +83,13 @@ def profiles_root(tmp_path: Path) -> Path:
     d = tmp_path / "profiles"
     d.mkdir()
     return d
+
+
+@pytest.fixture
+def ranks(tmp_path: Path) -> tuple[Path, Path]:
+    """Return (user_rank, bundled_rank) directories, user winning."""
+    user = tmp_path / "user" / "profiles"
+    bundled = tmp_path / "pkg" / "profiles"
+    user.mkdir(parents=True)
+    bundled.mkdir(parents=True)
+    return user, bundled

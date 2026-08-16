@@ -57,6 +57,17 @@ class TestResolveConstraints:
         with pytest.raises(HookSpecError):
             validate_hookspec(spec)
 
+    @pytest.mark.parametrize("rva", [-1, 0x1_0000_0000_0000])
+    def test_rva_must_be_a_bounded_module_offset(self, rva):
+        spec = HookSpec(hook_id="x", resolve="rva", module="Game.exe",
+                        rva=rva, has_hash_pin=True)
+        with pytest.raises(HookSpecError):
+            validate_hookspec(spec)
+
+    def test_unknown_resolve_mode_rejected(self):
+        with pytest.raises(HookSpecError):
+            validate_hookspec(_minimal(resolve="guess"))
+
 
 class TestEntryDelta:
     def test_entry_delta_in_range_ok(self):
@@ -122,6 +133,15 @@ class TestLengthMode:
     def test_fixed_mode_with_bytes_ok(self):
         validate_hookspec(_minimal(length_mode="fixed", fixed_bytes=32))
 
+    @pytest.mark.parametrize("fixed_bytes", [-1, 0, 65537])
+    def test_fixed_bytes_are_bounded(self, fixed_bytes):
+        with pytest.raises(HookSpecError):
+            validate_hookspec(_minimal(length_mode="fixed", fixed_bytes=fixed_bytes))
+
+    def test_unknown_length_mode_rejected(self):
+        with pytest.raises(HookSpecError):
+            validate_hookspec(_minimal(length_mode="until_magic"))
+
 
 class TestCallSites:
     def test_allow_policy_requires_module_rva_shape(self):
@@ -137,6 +157,10 @@ class TestCallSites:
         with pytest.raises(HookSpecError):
             validate_hookspec(_minimal(call_site_policy="allow",
                                        call_sites=("m.dll+0x" + "a" * 60,)))
+
+    def test_unknown_call_site_policy_rejected(self):
+        with pytest.raises(HookSpecError):
+            validate_hookspec(_minimal(call_site_policy="prefer"))
 
 
 class TestFilterAndAssembly:
@@ -161,6 +185,10 @@ class TestFilterAndAssembly:
             validate_hookspec(_minimal(assembly=Assembly(max_chars=0)))
         with pytest.raises(HookSpecError):
             validate_hookspec(_minimal(assembly=Assembly(max_chars=100001)))
+
+    def test_unknown_assembly_mode_rejected(self):
+        with pytest.raises(HookSpecError):
+            validate_hookspec(_minimal(assembly=Assembly(mode="batch")))
 
 
 class TestHookId:

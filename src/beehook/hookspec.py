@@ -89,6 +89,8 @@ def validate_hookspec(spec: HookSpec) -> None:
         raise HookSpecError("hook_id must be 1..64 chars")
     if not spec.module:
         raise HookSpecError(f"{hid}: module is required")
+    if any(separator in spec.module for separator in ("/", "\\", ":")):
+        raise HookSpecError(f"{hid}: module must be a module name, not a path")
 
     # --- resolve mode ---
     if spec.resolve == "signature":
@@ -101,12 +103,18 @@ def validate_hookspec(spec: HookSpec) -> None:
             raise HookSpecError(f"{hid}: export resolve requires an export name")
         if spec.entry_delta != 0:
             raise HookSpecError(f"{hid}: entry_delta is only valid for signature resolve")
+        if not (-0x400 <= spec.export_offset <= 0x400):
+            raise HookSpecError(f"{hid}: export_offset must be in -0x400..0x400")
     elif spec.resolve == "rva":
         if spec.rva is None:
             raise HookSpecError(f"{hid}: rva resolve requires an rva value")
         if not spec.has_hash_pin:
             # A fixed rva on an unpinned build reads arbitrary memory (D6).
             raise HookSpecError(f"{hid}: rva resolve requires a known_sha256 hash pin")
+        if isinstance(spec.rva, bool) or not isinstance(spec.rva, int) or not (
+            0 <= spec.rva <= 0xFFFF_FFFF_FFFF
+        ):
+            raise HookSpecError(f"{hid}: rva must be an integer in 0..0xffffffffffff")
         if spec.entry_delta != 0:
             raise HookSpecError(f"{hid}: entry_delta is only valid for signature resolve")
     else:  # pragma: no cover - Literal guards this
@@ -124,16 +132,30 @@ def validate_hookspec(spec: HookSpec) -> None:
         raise HookSpecError(f"{hid}: padding must be in 0..4096")
 
     # --- length ---
-    if spec.length_mode == "arg" and spec.length_arg_offset is None:
-        raise HookSpecError(f"{hid}: length_mode 'arg' requires length_arg_offset")
-    if spec.length_mode == "fixed" and spec.fixed_bytes is None:
-        raise HookSpecError(f"{hid}: length_mode 'fixed' requires fixed_bytes")
+    if spec.length_mode not in ("strlen", "arg", "single_char", "fixed"):
+        raise HookSpecError(f"{hid}: unknown length mode {spec.length_mode!r}")
+    if spec.length_mode == "arg":
+        if spec.length_arg_offset is None:
+            raise HookSpecError(f"{hid}: length_mode 'arg' requires length_arg_offset")
+        if isinstance(spec.length_arg_offset, bool) or not isinstance(
+            spec.length_arg_offset, int
+        ) or abs(spec.length_arg_offset) > 0x1000:
+            raise HookSpecError(f"{hid}: |length_arg_offset| must be <= 0x1000")
+    if spec.length_mode == "fixed":
+        if spec.fixed_bytes is None:
+            raise HookSpecError(f"{hid}: length_mode 'fixed' requires fixed_bytes")
+        if isinstance(spec.fixed_bytes, bool) or not isinstance(spec.fixed_bytes, int) or not (
+            1 <= spec.fixed_bytes <= 65536
+        ):
+            raise HookSpecError(f"{hid}: fixed_bytes must be in 1..65536")
     if not (1 <= spec.null_terminators <= 4):
         raise HookSpecError(f"{hid}: null_terminators must be in 1..4")
     if not (1 <= spec.max_bytes <= 65536):
         raise HookSpecError(f"{hid}: max_bytes must be in 1..65536")
 
     # --- stream identity / policy ---
+    if spec.call_site_policy not in ("any", "allow", "block"):
+        raise HookSpecError(f"{hid}: unknown call-site policy {spec.call_site_policy!r}")
     if spec.call_site_policy in ("allow", "block"):
         for cs in spec.call_sites:
             if len(cs) > 64:
@@ -149,6 +171,8 @@ def validate_hookspec(spec: HookSpec) -> None:
 
     # --- assembly ---
     a = spec.assembly
+    if a.mode not in ("passthrough", "debounce", "accumulate"):
+        raise HookSpecError(f"{hid}: unknown assembly mode {a.mode!r}")
     if not (1 <= a.idle_ms <= 10000):
         raise HookSpecError(f"{hid}: assembly.idle_ms must be in 1..10000")
     if len(a.separator) > 8:
