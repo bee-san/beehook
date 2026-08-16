@@ -10,11 +10,17 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
+from .assemble import LineAssembler
 from .bounds import BoundsError, clamp_int, format_module_rva
+from .clock import FakeClock
+from .decode import Decoder
 from .diagnostics import DiagnosticCode, failure_diagnostic
-from .model import Diagnostic
+from .model import CapturedEvent, DecodedLine, Diagnostic, StreamId
 from .platform import Arch, ModuleInfo, PlatformError, TargetInfo
+from .profile import ProfileError, select_profile
 
 _SYNTHETIC_BASE = 0x1000_0000
 _MAX_MODULE_SIZE = 0xFFFF_FFFF
@@ -223,6 +229,16 @@ class SyntheticScenarioResult:
     diagnostics: tuple[Diagnostic, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class SyntheticWorkflowResult:
+    """Sanitized result from the complete platform-neutral host pipeline."""
+
+    scenario: str
+    success: bool
+    line: DecodedLine | None
+    diagnostics: tuple[Diagnostic, ...]
+
+
 def run_synthetic_scenario(scenario: object) -> SyntheticScenarioResult:
     """Run one deterministic identity gate and module-relative memory read."""
     if not _valid_scenario(scenario):
@@ -274,6 +290,108 @@ def standard_scenarios() -> tuple[SyntheticScenario, ...]:
         invalid_range_scenario(),
         target_change_scenario(),
     )
+
+
+def run_synthetic_workflow(name: str = "successful_read") -> SyntheticWorkflowResult:
+    """Exercise identity, profile selection, read, decode, and line assembly."""
+    factories = {
+        "successful_read": successful_read_scenario,
+        "partial_read": partial_read_scenario,
+        "invalid_range": invalid_range_scenario,
+        "target_change": target_change_scenario,
+    }
+    factory = factories.get(name)
+    if factory is None:
+        return SyntheticWorkflowResult(
+            "invalid_scenario",
+            False,
+            None,
+            (failure_diagnostic(DiagnosticCode.CONFIGURATION),),
+        )
+
+    scenario = factory()
+    try:
+        identity = scenario.target.resolve(name=scenario.module)
+        with TemporaryDirectory(prefix="beehook-synthetic-") as temporary:
+            rank = Path(temporary)
+            _write_synthetic_profile(rank, scenario.expected_sha256)
+            profile = select_profile(
+                (rank,),
+                arch=identity.arch,
+                executable_name=identity.executable_name,
+                sha256=identity.sha256,
+            )
+    except (OSError, PlatformError, ProfileError):
+        return _workflow_failure(name, DiagnosticCode.IDENTITY)
+
+    probe = run_synthetic_scenario(scenario)
+    if not probe.success:
+        return SyntheticWorkflowResult(name, False, None, probe.diagnostics)
+
+    hook = profile.hooks[0]
+    try:
+        payload = scenario.target.read_rva(scenario.module, scenario.rva, scenario.size)
+        clock = FakeClock()
+        event = CapturedEvent(
+            StreamId(hook.hook_id, f"{scenario.module}+0x20"),
+            payload,
+            hook.encoding,
+            clock.now_ms(),
+        )
+        decoded = Decoder().decode(
+            event,
+            single_char=hook.single_char,
+            big_endian=hook.big_endian,
+        )
+    except (PlatformError, TypeError, ValueError):
+        return _workflow_failure(name, DiagnosticCode.DECODE)
+    if decoded is None:
+        return _workflow_failure(name, DiagnosticCode.DECODE)
+
+    try:
+        lines = LineAssembler(clock).push(event, decoded, hook.assembly)
+    except (TypeError, ValueError):
+        return _workflow_failure(name, DiagnosticCode.ASSEMBLY)
+    if len(lines) != 1:
+        return _workflow_failure(name, DiagnosticCode.ASSEMBLY)
+    return SyntheticWorkflowResult(name, True, lines[0], ())
+
+
+def _write_synthetic_profile(rank: Path, executable_hash: str) -> None:
+    profile_dir = rank / "synthetic-cli"
+    profile_dir.mkdir()
+    (profile_dir / "profile.toml").write_text(
+        f'''schema = 1
+id = "synthetic-cli"
+engine = "synthetic"
+
+[meta]
+name = "Synthetic CLI Target"
+
+[target]
+arch = "ia32"
+module = "Game.exe"
+executable_names = ["Game.exe"]
+known_sha256 = ["{executable_hash}"]
+
+[defaults]
+encoding = "cp932"
+max_bytes = 5
+
+[[hook]]
+id = "dialogue"
+resolve = {{ mode = "signature", module = "Game.exe", pattern = "68 65 6c 6c 6f" }}
+max_bytes = 5
+
+[hook.assembly]
+mode = "passthrough"
+''',
+        encoding="utf-8",
+    )
+
+
+def _workflow_failure(name: str, code: DiagnosticCode) -> SyntheticWorkflowResult:
+    return SyntheticWorkflowResult(name, False, None, (failure_diagnostic(code),))
 
 
 def _scenario_target() -> SyntheticTarget:

@@ -1,31 +1,51 @@
-"""Importable CLI skeleton.
-
-The full command surface (``attach`` / ``hook`` / ``profiles`` / ``doctor``,
-plan Part 1) lands with the acquisition path. This card ships only the skeleton
-the plan requires: an argument parser, subcommand stubs, and defined exit codes,
-so ``python -m beehook`` runs on Linux with no Frida present and the entry point
-declared in ``pyproject.toml`` (``beehook = "beehook.cli:main"``) resolves.
+"""Platform-neutral command-line entrypoint.
 
 Exit codes are stable contract:
 
 * ``0``  success
 * ``2``  usage error (argparse's own convention, kept)
 * ``3``  a subcommand is not implemented in this build yet
+* ``4``  a deterministic synthetic workflow failed
 """
 
 from __future__ import annotations
 
 import argparse
+import importlib.util
+import json
+import platform
+import sys
 from collections.abc import Sequence
+from typing import Any
 
 from . import SCHEMA_MAX, __version__
+from .diagnostics import DiagnosticCode
+from .synthetic import run_synthetic_workflow
 
 EXIT_OK = 0
 EXIT_USAGE = 2
 EXIT_NOT_IMPLEMENTED = 3
+EXIT_SYNTHETIC_FAILED = 4
 
-# Subcommands the plan defines; each is a not-yet-implemented stub in this card.
-_ACQUISITION_COMMANDS = ("attach", "hook", "profiles", "doctor")
+_ACQUISITION_COMMANDS = ("attach", "hook", "profiles")
+_SYNTHETIC_SCENARIOS = (
+    "successful_read",
+    "partial_read",
+    "invalid_range",
+    "target_change",
+)
+_ACTIONS = {
+    DiagnosticCode.CONFIGURATION.value: "Validate the profile and command configuration.",
+    DiagnosticCode.IDENTITY.value: (
+        "Verify the target executable and select a matching hash-pinned profile."
+    ),
+    DiagnosticCode.BOUNDS.value: "Correct the hook range so it remains inside the target module.",
+    DiagnosticCode.DECODE.value: "Verify the profile encoding and captured byte bounds.",
+    DiagnosticCode.ASSEMBLY.value: "Verify the profile line-assembly settings.",
+    DiagnosticCode.PLATFORM_CAPABILITY.value: (
+        "Run acquisition commands on Windows with the required optional dependencies."
+    ),
+}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -52,7 +72,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_hook.add_argument("--hcode", required=True, help="an AGTH-style /H… hook code")
 
     sub.add_parser("profiles", help="list resolved profiles across the search ranks")
-    sub.add_parser("doctor", help="environment diagnostics")
+    sub.add_parser("doctor", help="report environment and package capabilities")
+    p_synthetic = sub.add_parser(
+        "synthetic",
+        help="run a deterministic platform-neutral end-to-end target",
+    )
+    p_synthetic.add_argument(
+        "--scenario",
+        choices=_SYNTHETIC_SCENARIOS,
+        default="successful_read",
+        help="success or representative failure path to exercise",
+    )
 
     return parser
 
@@ -66,6 +96,44 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help()
         return EXIT_OK
 
+    if args.command == "doctor":
+        _print_json(_doctor_report())
+        return EXIT_OK
+
+    if args.command == "synthetic":
+        result = run_synthetic_workflow(args.scenario)
+        if result.success:
+            assert result.line is not None
+            line = result.line
+            _print_json(
+                {
+                    "command": "synthetic",
+                    "scenario": result.scenario,
+                    "status": "ok",
+                    "event": {
+                        "seq": line.seq,
+                        "stream": str(line.stream),
+                        "text": line.text,
+                        "encoding": line.encoding,
+                        "t_first_ms": line.t_first_ms,
+                        "t_commit_ms": line.t_commit_ms,
+                        "warnings": [_diagnostic(item) for item in line.warnings],
+                    },
+                }
+            )
+            return EXIT_OK
+        _print_json(
+            {
+                "command": "synthetic",
+                "scenario": result.scenario,
+                "status": "error",
+                "diagnostics": [
+                    _diagnostic(item, synthetic=True) for item in result.diagnostics
+                ],
+            }
+        )
+        return EXIT_SYNTHETIC_FAILED
+
     if args.command in _ACQUISITION_COMMANDS:
         parser.exit(
             EXIT_NOT_IMPLEMENTED,
@@ -75,6 +143,64 @@ def main(argv: Sequence[str] | None = None) -> int:
     # argparse rejects unknown subcommands before we get here.
     parser.print_help()  # pragma: no cover - unreachable with the current commands
     return EXIT_OK  # pragma: no cover
+
+
+def _doctor_report() -> dict[str, Any]:
+    windows = sys.platform == "win32"
+    frida_available = importlib.util.find_spec("frida") is not None
+    acquisition_implemented = False
+    diagnostics: list[dict[str, str]] = []
+    if not windows:
+        diagnostics.append(
+            {
+                "level": "info",
+                "code": DiagnosticCode.PLATFORM_CAPABILITY.value,
+                "message": "Windows acquisition is unavailable on this platform",
+                "action": "Use doctor and synthetic; acquisition is not implemented in this build.",
+            }
+        )
+    elif not acquisition_implemented:
+        diagnostics.append(
+            {
+                "level": "warn",
+                "code": DiagnosticCode.PLATFORM_CAPABILITY.value,
+                "message": "Windows acquisition is not implemented in this build",
+                "action": "Use doctor and synthetic until the Windows backend is available.",
+            }
+        )
+    return {
+        "command": "doctor",
+        "status": "ok",
+        "version": __version__,
+        "schema_max": SCHEMA_MAX,
+        "python": platform.python_version(),
+        "platform": sys.platform,
+        "capabilities": {
+            "platform_neutral_core": True,
+            "windows_platform": windows,
+            "windows_acquisition": windows and acquisition_implemented,
+            "frida": frida_available,
+        },
+        "diagnostics": diagnostics,
+    }
+
+
+def _diagnostic(diagnostic: Any, *, synthetic: bool = False) -> dict[str, str]:
+    action = _ACTIONS.get(
+        diagnostic.code,
+        "Review the diagnostic and profile settings.",
+    )
+    if synthetic and diagnostic.code == DiagnosticCode.PLATFORM_CAPABILITY.value:
+        action = "Inspect the synthetic read fault; Windows APIs are not required."
+    return {
+        "code": diagnostic.code,
+        "message": diagnostic.message,
+        "action": action,
+    }
+
+
+def _print_json(value: dict[str, Any]) -> None:
+    print(json.dumps(value, ensure_ascii=False, sort_keys=True))
 
 
 if __name__ == "__main__":  # pragma: no cover
