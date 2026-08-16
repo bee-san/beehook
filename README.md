@@ -10,7 +10,10 @@ post-layout glyph rectangles, beehook emits those too, so an overlay can positio
 over the game's text without OCR at all. Each committed line optionally carries a captured voice
 clip.
 
-**Status: design complete, no code yet.** Everything here is documentation.
+**Status:** the installable Python 3.11+ host-side core now includes strict profile loading and
+selection, bounded decoding and line assembly, sanitized diagnostics, deterministic synthetic
+targets, and `doctor`/`synthetic` CLI workflows. Windows acquisition (`attach`, `hook`, and
+`profiles`) remains explicitly unimplemented.
 
 ## Layout
 
@@ -18,6 +21,8 @@ clip.
 |---|---|
 | `plans/beehook.md` | The design and build plan. Twelve parts, ~2,700 lines. Start here. |
 | `docs/` | Prior-art analyses plus the pinned coordinate contract and fixtures. |
+| `src/beehook/` | Installable platform-neutral host core and CLI. |
+| `tests/` | Linux-safe unit, boundary, deterministic-clock, synthetic-target, and CLI coverage. |
 
 ### The prior-art analyses
 
