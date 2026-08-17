@@ -168,7 +168,7 @@ Create:
 - `tests/fakes/memory.py`, `tests/test_reader.py`, `tests/test_mages_decoder.py`
 - `tests/windows/test_reader_integration.py`
 
-Linux CI: scripted torn reads, retry limit, short read, stale/unreadable region, target exit, count clamp, signed positions, invalid scales, controls/ruby/compound mapping, and text-only fallback. Windows only: x86 target from x64 host, real `VirtualQueryEx`/`ReadProcessMemory`, window/client lookup, pinned game acceptance. Never mark proprietary-game acceptance executed without that exact build.
+Linux CI: scripted torn reads, retry limit, short read, stale/unreadable region, target exit, oversized-count refusal, signed positions, invalid scales, controls/ruby/compound mapping, and text-only fallback. Windows only: x86 target from x64 host, real `VirtualQueryEx`/`ReadProcessMemory`, window/client lookup, pinned game acceptance. Never mark proprietary-game acceptance executed without that exact build.
 
 ### Card 3: native geometry and compatibility adapter
 

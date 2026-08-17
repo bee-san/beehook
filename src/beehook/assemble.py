@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 
+from ._text import truncate_utf16, utf16_code_units
 from .clock import Clock
 from .hookspec import Assembly
 from .model import CapturedEvent, Decoded, DecodedLine, Diagnostic, StreamId
@@ -109,9 +110,10 @@ class LineAssembler:
                 return tuple(committed)
             state = _StreamState(config)
             self._streams[event.stream] = state
-        elif state.config != config and state.fragments:
-            committed.append(self._commit(event.stream, state, now))
-            state.config = config
+        elif state.config != config:
+            if state.fragments:
+                committed.append(self._commit(event.stream, state, now))
+            self._reset_for_config(state, config)
         else:
             state.config = config
 
@@ -130,7 +132,9 @@ class LineAssembler:
         if config.mode == "passthrough":
             state.fragments = [decoded.text]
             state.warnings = list(decoded.warnings)
-            if len(decoded.text) > config.max_chars:
+            if utf16_code_units(
+                decoded.text, stop_after=config.max_chars
+            ) > config.max_chars:
                 state.warnings.append(
                     self._report(
                         event.stream,
@@ -157,8 +161,9 @@ class LineAssembler:
 
         joined = self._joined(state)
         limit_reached = state.fragment_count >= self._max_fragments
-        line_limit_reached = len(joined) >= config.max_chars
-        line_too_long = len(joined) > config.max_chars
+        joined_units = utf16_code_units(joined, stop_after=config.max_chars)
+        line_limit_reached = joined_units >= config.max_chars
+        line_too_long = joined_units > config.max_chars
         if limit_reached:
             state.warnings.append(
                 self._report(
@@ -220,7 +225,7 @@ class LineAssembler:
         state: _StreamState,
         now: float,
     ) -> DecodedLine:
-        text = self._joined(state)[: state.config.max_chars]
+        text = truncate_utf16(self._joined(state), state.config.max_chars)
         self._seq += 1
         line = DecodedLine(
             self._seq,
@@ -239,6 +244,18 @@ class LineAssembler:
         state.fragment_count = 0
         return line
 
+    @staticmethod
+    def _reset_for_config(state: _StreamState, config: Assembly) -> None:
+        state.config = config
+        state.fragments.clear()
+        state.warnings.clear()
+        state.encoding = ""
+        state.first_ms = None
+        state.last_ms = None
+        state.last_fragment = None
+        state.last_fragment_ms = None
+        state.fragment_count = 0
+
     def _report(self, stream: StreamId, code: str, message: str) -> Diagnostic:
         diagnostic = Diagnostic(
             "warn", code, message, stream.hook_id, stream.call_site
@@ -252,7 +269,13 @@ def _validate_config(config: Assembly) -> None:
         raise ValueError("unknown assembly mode")
     if not 1 <= config.idle_ms <= 10000:
         raise ValueError("idle_ms must be in 1..10000")
-    if not isinstance(config.separator, str) or len(config.separator) > 8:
+    if not isinstance(config.separator, str):
+        raise ValueError("separator must be a string of at most 8 characters")
+    try:
+        separator_units = utf16_code_units(config.separator, stop_after=8)
+    except ValueError as exc:
+        raise ValueError("separator contains invalid Unicode") from exc
+    if separator_units > 8:
         raise ValueError("separator must be a string of at most 8 characters")
     if not 1 <= config.max_chars <= 100000:
         raise ValueError("max_chars must be in 1..100000")

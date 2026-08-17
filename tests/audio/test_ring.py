@@ -6,10 +6,13 @@ detection, epoch handling, and eviction are deterministic without a device.
 
 from __future__ import annotations
 
+import builtins
 import struct
+import threading
 
 import pytest
 
+import beehook.audio.ring as ring_module
 from beehook.audio.ring import (
     RING_SECONDS,
     AudioFormat,
@@ -42,6 +45,31 @@ class TestAudioFormat:
         with pytest.raises(ValueError):
             AudioFormat(rate=48_000, channels=0, bits=16)
 
+    @pytest.mark.parametrize(
+        ("rate", "channels"),
+        [(8_000, 1), (44_100, 2), (192_000, 8)],
+    )
+    def test_accepts_supported_format_boundaries(self, rate: int, channels: int):
+        assert AudioFormat(rate=rate, channels=channels).bytes_per_frame == channels * 2
+
+    @pytest.mark.parametrize("rate", [1, 7_999, 192_001, 2**63])
+    def test_rejects_rates_outside_the_supported_range(self, rate: int):
+        with pytest.raises(ValueError, match="rate"):
+            AudioFormat(rate=rate, channels=2)
+
+    @pytest.mark.parametrize("channels", [9, 64, 2**31])
+    def test_rejects_channels_outside_the_supported_range(self, channels: int):
+        with pytest.raises(ValueError, match="channels"):
+            AudioFormat(rate=48_000, channels=channels)
+
+    @pytest.mark.parametrize(
+        ("rate", "channels", "bits"),
+        [(48_000.0, 2, 16), (48_000, True, 16), (48_000, 2, True)],
+    )
+    def test_rejects_non_integer_format_fields(self, rate, channels, bits):
+        with pytest.raises(ValueError):
+            AudioFormat(rate=rate, channels=channels, bits=bits)
+
 
 class TestCapacity:
     def test_capacity_frames_is_ring_seconds_times_rate(self):
@@ -52,6 +80,10 @@ class TestCapacity:
         ring = RingBuffer(_fmt(), clock=FakeClock())
         assert ring.frames_written == 0
         assert ring.epoch == 0
+
+    def test_rejects_capacity_larger_than_the_fixed_ring_limit(self):
+        with pytest.raises(ValueError, match="ring_seconds"):
+            RingBuffer(_fmt(rate=8_000, channels=1), clock=FakeClock(), ring_seconds=RING_SECONDS + 1)
 
 
 class TestWriteAndClock:
@@ -90,22 +122,62 @@ class TestReadFrames:
         assert data == _pcm(10, 1, value=7)
 
     def test_wraparound_overwrites_oldest_and_reads_newest(self):
-        fmt = AudioFormat(rate=10, channels=1, bits=16)  # tiny ring for the test
-        ring = RingBuffer(fmt, clock=FakeClock(), ring_seconds=1)  # capacity 10 frames
-        ring.write(_pcm(6, 1, value=1))
-        ring.write(_pcm(6, 1, value=2))  # total 12 frames written into a 10-frame ring
+        fmt = AudioFormat(rate=8_000, channels=1, bits=16)
+        ring = RingBuffer(fmt, clock=FakeClock(), ring_seconds=1)
+        ring.write(_pcm(6_000, 1, value=1))
+        ring.write(_pcm(6_000, 1, value=2))
         lo, hi = ring.live_span()
-        assert lo == 2 and hi == 12  # oldest two frames evicted
-        # Frames 2..12 are readable; the last six are value 2.
-        tail = ring.read_frames(6, 6)
-        assert tail == _pcm(6, 1, value=2)
+        assert lo == 4_000 and hi == 12_000
+        tail = ring.read_frames(6_000, 6_000)
+        assert tail == _pcm(6_000, 1, value=2)
 
     def test_reading_an_evicted_window_raises_window_evicted(self):
-        fmt = AudioFormat(rate=10, channels=1, bits=16)
+        fmt = AudioFormat(rate=8_000, channels=1, bits=16)
         ring = RingBuffer(fmt, clock=FakeClock(), ring_seconds=1)
-        ring.write(_pcm(15, 1, value=1))  # only frames 5..15 survive
+        ring.write(_pcm(12_000, 1, value=1))
         with pytest.raises(WindowEvicted):
-            ring.read_frames(0, 3)
+            ring.read_frames(0, 3_000)
+
+    def test_reader_cannot_observe_published_count_before_pcm_copy_finishes(self):
+        copy_entered = threading.Event()
+        release_copy = threading.Event()
+        reader_finished = threading.Event()
+
+        class BlockingBuffer(bytearray):
+            def __setitem__(self, key, value):
+                copy_entered.set()
+                assert release_copy.wait(2.0)
+                return super().__setitem__(key, value)
+
+        ring = RingBuffer(
+            _fmt(rate=8_000, channels=1),
+            clock=FakeClock(),
+            ring_seconds=1,
+        )
+        ring._buffer = BlockingBuffer(len(ring._buffer))
+        expected = _pcm(4, 1, value=123)
+        observed: list[tuple[int, bytes]] = []
+
+        writer = threading.Thread(target=lambda: ring.write(expected))
+
+        def read_published() -> None:
+            frames = ring.frames_written
+            data = ring.read_frames(0, frames) if frames else b""
+            observed.append((frames, data))
+            reader_finished.set()
+
+        writer.start()
+        assert copy_entered.wait(1.0)
+        reader = threading.Thread(target=read_published)
+        reader.start()
+        try:
+            assert not reader_finished.wait(0.1)
+        finally:
+            release_copy.set()
+            writer.join(timeout=2.0)
+            reader.join(timeout=2.0)
+
+        assert observed == [(4, expected)]
 
 
 class TestGapFill:
@@ -127,6 +199,27 @@ class TestGapFill:
         clock.advance(1.0)  # 1 ms drift, under the 30 ms gap threshold
         ring.write(_pcm(48, 2))
         assert ring.padded_frames == 0
+
+    def test_long_gap_is_truncated_before_any_silence_allocation(self, monkeypatch):
+        clock = FakeClock(0.0)
+        ring = RingBuffer(_fmt(rate=8_000, channels=1), clock=clock, ring_seconds=1)
+        ring.write(_pcm(8, 1))
+        requested: list[int] = []
+
+        def guarded_bytes(value=b"", *args, **kwargs):
+            if isinstance(value, int):
+                requested.append(value)
+                if value > ring.capacity_frames * ring.fmt.bytes_per_frame:
+                    raise AssertionError("silence allocation exceeded ring capacity")
+            return builtins.bytes(value, *args, **kwargs)
+
+        monkeypatch.setattr(ring_module, "bytes", guarded_bytes, raising=False)
+        clock.advance(1_000_000_000.0)
+        ring.write(_pcm(8, 1))
+
+        assert ring.padded_frames <= ring.capacity_frames
+        assert ring.frames_written <= 8 + ring.capacity_frames + 8
+        assert not requested or max(requested) <= ring.capacity_frames * ring.fmt.bytes_per_frame
 
 
 class TestDrift:

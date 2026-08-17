@@ -43,8 +43,13 @@
         "additionalProperties": false,
         "required": ["engineIndex", "text", "x", "y", "width", "height"],
         "properties": {
-          "engineIndex": { "type": "integer", "minimum": 0 },
-          "text": { "type": "string", "minLength": 1, "maxLength": 32 },
+          "engineIndex": { "type": "integer", "minimum": 0, "maximum": 1999 },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32,
+            "x-maxUtf16CodeUnits": 32
+          },
           "x": { "type": "integer", "minimum": -32768, "maximum": 32768 },
           "y": { "type": "integer", "minimum": -32768, "maximum": 32768 },
           "width": { "type": "integer", "minimum": 1, "maximum": 4096 },
@@ -62,8 +67,8 @@
       "properties": {
         "x": { "type": "integer", "minimum": -32768, "maximum": 32768 },
         "y": { "type": "integer", "minimum": -32768, "maximum": 32768 },
-        "width": { "type": "integer", "minimum": 1 },
-        "height": { "type": "integer", "minimum": 1 }
+        "width": { "type": "integer", "minimum": 1, "maximum": 16384 },
+        "height": { "type": "integer", "minimum": 1, "maximum": 16384 }
       }
     },
     "producer": {
@@ -73,7 +78,12 @@
       "properties": {
         "kind": { "const": "engine-hook" },
         "version": { "const": 1 },
-        "integrationId": { "type": "string", "minLength": 1, "maxLength": 128 }
+        "integrationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxUtf16CodeUnits": 128
+        }
       }
     }
   }

@@ -20,6 +20,9 @@ are properties of the encoder and the disk and belong in code (plan Part 7).
 
 from __future__ import annotations
 
+import os
+import shutil
+import stat
 import subprocess
 import time
 import wave
@@ -27,12 +30,24 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from ._filesystem import (
+    direct_child,
+    ensure_safe_directory,
+    is_reparse,
+    is_safe_directory,
+    lexical_absolute,
+    open_bounded_regular,
+    open_new_regular,
+    open_safe_directory_fd,
+    safe_unlink_child,
+)
 from .ring import AudioFormat
 
 OPUS_BITRATE = 32_000
 RETAIN_CLIPS = 500
 RETAIN_BYTES = 500 * 1024 * 1024
 RETAIN_DAYS = 7
+FFMPEG_TIMEOUT_SECONDS = 30
 
 Runner = Callable[[list[str]], int]
 
@@ -54,8 +69,9 @@ def _default_runner(argv: list[str]) -> int:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
+            timeout=FFMPEG_TIMEOUT_SECONDS,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return 127
     return completed.returncode
 
@@ -74,7 +90,13 @@ class ClipEncoder:
         ffmpeg: str | None,
         runner: Runner | None = None,
     ) -> None:
-        self._audio_dir = Path(session_dir) / "audio"
+        absolute_session = lexical_absolute(session_dir)
+        self._session_dir = absolute_session
+        self._audio_dir = (
+            absolute_session / "audio"
+            if absolute_session is not None
+            else Path(session_dir) / "audio"
+        )
         self._ffmpeg = ffmpeg
         self._runner = runner or _default_runner
 
@@ -92,21 +114,31 @@ class ClipEncoder:
         if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
             raise ValueError("seq must be a non-negative integer")
         try:
-            self._audio_dir.mkdir(parents=True, exist_ok=True)
+            if self._session_dir is None:
+                return None
+            if ensure_safe_directory(self._session_dir) is None:
+                return None
+            if ensure_safe_directory(self._audio_dir) is None:
+                return None
             if self._ffmpeg is not None:
                 clip = self._encode_opus(seq, pcm, fmt)
                 if clip is not None:
                     return clip
             return self._encode_wav(seq, pcm, fmt)
-        except OSError:
-            # Disk full / permission / I/O error: audio is never load-bearing,
-            # so drop it for this line and make sure no partial artifact remains.
-            for suffix in (".opus", ".wav", ".s16le"):
-                (self._audio_dir / f"{seq:06d}{suffix}").unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001 - every codec/disk failure is audio-only
+            self._cleanup(seq)
             return None
 
     def _encode_opus(self, seq: int, pcm: bytes, fmt: AudioFormat) -> EncodedClip | None:
         out = self._audio_dir / f"{seq:06d}.opus"
+        try:
+            out.lstat()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return None
+        else:
+            return None
         argv = [
             self._ffmpeg,
             "-hide_banner",
@@ -129,25 +161,43 @@ class ClipEncoder:
         # The trimmed PCM is small; hand it via a temporary raw file so the
         # injected runner stays a simple argv->int contract.
         raw = self._audio_dir / f"{seq:06d}.s16le"
-        raw.write_bytes(pcm)
+        raw_handle = open_new_regular(self._audio_dir, raw.name)
+        if raw_handle is None:
+            return None
+        with raw_handle:
+            raw_handle.write(pcm)
         argv[argv.index("pipe:0")] = str(raw)
         try:
             code = self._runner(argv)
         finally:
-            raw.unlink(missing_ok=True)
-        if code == 0 and out.exists():
-            return EncodedClip(seq=seq, path=out, format="opus")
-        out.unlink(missing_ok=True)
+            safe_unlink_child(self._audio_dir, raw.name)
+        if code == 0 and is_safe_directory(self._audio_dir):
+            opened = open_bounded_regular(self._audio_dir, out.name, RETAIN_BYTES)
+            if opened is not None:
+                handle, _ = opened
+                handle.close()
+                return EncodedClip(seq=seq, path=out, format="opus")
+        safe_unlink_child(self._audio_dir, out.name)
         return None
 
     def _encode_wav(self, seq: int, pcm: bytes, fmt: AudioFormat) -> EncodedClip:
         out = self._audio_dir / f"{seq:06d}.wav"
-        with wave.open(str(out), "wb") as handle:
-            handle.setnchannels(fmt.channels)
-            handle.setsampwidth(fmt.bits // 8)
-            handle.setframerate(fmt.rate)
-            handle.writeframes(pcm)
+        raw_handle = open_new_regular(self._audio_dir, out.name)
+        if raw_handle is None:
+            raise OSError("audio output path is not a safe new regular file")
+        with raw_handle:
+            with wave.open(raw_handle, "wb") as handle:
+                handle.setnchannels(fmt.channels)
+                handle.setsampwidth(fmt.bits // 8)
+                handle.setframerate(fmt.rate)
+                handle.writeframes(pcm)
         return EncodedClip(seq=seq, path=out, format="wav")
+
+    def _cleanup(self, seq: int) -> None:
+        if self._session_dir is None or not is_safe_directory(self._audio_dir):
+            return
+        for suffix in (".opus", ".wav", ".s16le"):
+            safe_unlink_child(self._audio_dir, f"{seq:06d}{suffix}")
 
 
 def _seq_of(path: Path) -> int:
@@ -159,53 +209,99 @@ def _seq_of(path: Path) -> int:
 
 def sweep_retention(audio_dir: Path | str, *, max_clips: int, max_bytes: int) -> int:
     """Evict clips by ascending sequence until under both caps. Returns count removed."""
-    directory = Path(audio_dir)
-    if not directory.is_dir():
+    if (
+        isinstance(max_clips, bool)
+        or not isinstance(max_clips, int)
+        or max_clips < 0
+        or isinstance(max_bytes, bool)
+        or not isinstance(max_bytes, int)
+        or max_bytes < 0
+    ):
+        raise ValueError("retention caps must be non-negative integers")
+    directory = lexical_absolute(audio_dir)
+    if directory is None or not is_safe_directory(directory):
         return 0
-    clips = sorted(
-        (p for p in directory.iterdir() if p.is_file() and _seq_of(p) >= 0),
-        key=_seq_of,
-    )
-    sizes = [p.stat().st_size for p in clips]
+    candidates: list[tuple[Path, int]] = []
+    try:
+        children = tuple(directory.iterdir())
+    except OSError:
+        return 0
+    for path in children:
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        if is_reparse(info) or not stat.S_ISREG(info.st_mode) or _seq_of(path) < 0:
+            continue
+        candidates.append((path, info.st_size))
+    candidates.sort(key=lambda item: _seq_of(item[0]))
+    clips = [item[0] for item in candidates]
+    sizes = [item[1] for item in candidates]
     total = sum(sizes)
+    remaining = len(clips)
     removed = 0
-    index = 0
-    while clips and (len(clips) - index > max_clips or total > max_bytes):
-        victim = clips[index]
-        total -= sizes[index]
-        victim.unlink(missing_ok=True)
-        removed += 1
-        index += 1
+    for victim, size in zip(clips, sizes, strict=True):
+        if remaining <= max_clips and total <= max_bytes:
+            break
+        if (
+            direct_child(directory, victim) is not None
+            and safe_unlink_child(directory, victim.name)
+        ):
+            total -= size
+            remaining -= 1
+            removed += 1
     return removed
 
 
 def sweep_old_sessions(sessions_dir: Path | str, *, keep_days: int) -> int:
     """Delete session directories whose mtime is older than ``keep_days``. Count removed."""
-    directory = Path(sessions_dir)
-    if not directory.is_dir():
+    if isinstance(keep_days, bool) or not isinstance(keep_days, int) or keep_days < 0:
+        raise ValueError("keep_days must be a non-negative integer")
+    directory = lexical_absolute(sessions_dir)
+    if directory is None or not is_safe_directory(directory):
         return 0
     cutoff = time.time() - keep_days * 86_400
     removed = 0
-    for child in directory.iterdir():
-        if not child.is_dir():
-            continue
+    try:
+        children = tuple(directory.iterdir())
+    except OSError:
+        return 0
+    for child in children:
         try:
-            mtime = child.stat().st_mtime
+            info = child.lstat()
         except OSError:
             continue
-        if mtime < cutoff:
-            _rmtree(child)
+        if is_reparse(info) or not stat.S_ISDIR(info.st_mode):
+            continue
+        if info.st_mtime < cutoff and _rmtree(child):
             removed += 1
     return removed
 
-
-def _rmtree(path: Path) -> None:
-    for child in sorted(path.rglob("*"), key=lambda p: len(p.parts), reverse=True):
-        try:
-            child.unlink() if child.is_file() or child.is_symlink() else child.rmdir()
-        except OSError:
-            pass
+def _rmtree(path: Path) -> bool:
+    if not getattr(shutil.rmtree, "avoids_symlink_attacks", False):
+        return False
+    parent = path.parent
+    if (
+        direct_child(parent, path) is None
+        or not is_safe_directory(parent)
+        or not is_safe_directory(path)
+    ):
+        return False
+    parent_descriptor = open_safe_directory_fd(parent)
     try:
-        path.rmdir()
-    except OSError:
-        pass
+        if parent_descriptor is not None:
+            shutil.rmtree(path.name, dir_fd=parent_descriptor)
+        elif os.name == "nt":
+            # Windows' safe rmtree implementation has no dir-fd API. Recheck
+            # every reparse component immediately before invoking it.
+            if not is_safe_directory(path):
+                return False
+            shutil.rmtree(path)
+        else:
+            return False
+    except (OSError, TypeError):
+        return False
+    finally:
+        if parent_descriptor is not None:
+            os.close(parent_descriptor)
+    return not os.path.lexists(path)

@@ -92,6 +92,7 @@ def test_synthetic_committed_line_reaches_two_agent_compatible_consumers() -> No
     workflow = run_synthetic_workflow("successful_read")
     assert workflow.success is True
     assert workflow.line is not None
+    assert workflow.geometry is not None
     server = _server()
     server.start()
     try:
@@ -100,7 +101,11 @@ def test_synthetic_committed_line_reaches_two_agent_compatible_consumers() -> No
         ) as second:
             server.wait_for_clients(2, timeout=5.0)
             server.broadcast(
-                line_frame(process_path="synthetic://Game.exe", line=workflow.line)
+                line_frame(
+                    process_path="synthetic://Game.exe",
+                    line=workflow.line,
+                    geometry=workflow.geometry,
+                )
             )
             first_frame = first.recv_json()
             second_frame = second.recv_json()
@@ -113,6 +118,11 @@ def test_synthetic_committed_line_reaches_two_agent_compatible_consumers() -> No
                 "id": "Game.exe",
                 "sentence": "hello",
                 "type": "copyText",
+            }
+            assert first_frame["dict_from_ocr"]["producer"] == {
+                "kind": "engine-hook",
+                "version": 1,
+                "integrationId": "synthetic-cli",
             }
     finally:
         server.close()

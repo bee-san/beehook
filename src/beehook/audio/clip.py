@@ -16,13 +16,29 @@ The store never blocks a text commit: a line ships immediately carrying the
 
 from __future__ import annotations
 
+import stat
+import threading
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
+from typing import BinaryIO
 
-from .encode import EncodedClip
+from ._filesystem import (
+    direct_child,
+    is_reparse,
+    is_safe_directory,
+    lexical_absolute,
+    open_bounded_regular,
+)
+from .encode import RETAIN_CLIPS, EncodedClip
 from .trim import WindowBounds
 
 _CONTENT_TYPES = {"opus": "audio/ogg", "wav": "audio/wav"}
+MAX_CLIP_STORE_ENTRIES = RETAIN_CLIPS
+# A default 20-second 48 kHz stereo s16le WAV is under 4 MiB. Keeping twice
+# that amount supports headers and modest format variation while bounding four
+# concurrent HTTP reads to 32 MiB before socket buffers.
+MAX_CLIP_RESPONSE_BYTES = 8 * 1024 * 1024
 
 
 class ClipState(str, Enum):
@@ -41,6 +57,21 @@ class ClipHttpResult:
 
 
 @dataclass(slots=True)
+class ClipHttpStream:
+    """A bounded, already-validated clip descriptor for streaming HTTP."""
+
+    status: int
+    handle: BinaryIO | None = None
+    length: int = 0
+    content_type: str | None = None
+
+    def close(self) -> None:
+        if self.handle is not None:
+            self.handle.close()
+            self.handle = None
+
+
+@dataclass(slots=True)
 class _Entry:
     state: ClipState
     clip: EncodedClip | None = None
@@ -50,16 +81,48 @@ class _Entry:
 
 
 class ClipStore:
-    """Thread-safe-enough seq->state map (single writer: the cutter task)."""
+    """Bounded, thread-safe seq->state map (single writer: the cutter task)."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        audio_dir: Path | str,
+        max_entries: int = MAX_CLIP_STORE_ENTRIES,
+        max_file_bytes: int = MAX_CLIP_RESPONSE_BYTES,
+    ) -> None:
+        if (
+            isinstance(max_entries, bool)
+            or not isinstance(max_entries, int)
+            or not 1 <= max_entries <= MAX_CLIP_STORE_ENTRIES
+        ):
+            raise ValueError(
+                f"max_entries must be an integer from 1 through {MAX_CLIP_STORE_ENTRIES}"
+            )
+        if (
+            isinstance(max_file_bytes, bool)
+            or not isinstance(max_file_bytes, int)
+            or not 1 <= max_file_bytes <= MAX_CLIP_RESPONSE_BYTES
+        ):
+            raise ValueError(
+                f"max_file_bytes must be an integer from 1 through {MAX_CLIP_RESPONSE_BYTES}"
+            )
+        absolute_audio_dir = lexical_absolute(audio_dir)
+        if (
+            absolute_audio_dir is None
+            or not is_safe_directory(absolute_audio_dir, allow_missing=True)
+        ):
+            raise ValueError("audio_dir must not contain traversal or reparse components")
+        self._audio_dir = absolute_audio_dir
+        self._max_entries = max_entries
+        self._max_file_bytes = max_file_bytes
         self._entries: dict[int, _Entry] = {}
+        self._lock = threading.Lock()
 
     def mark_pending(self, seq: int) -> None:
-        self._entries[_int_seq(seq)] = _Entry(ClipState.PENDING)
+        self._put(_int_seq(seq), _Entry(ClipState.PENDING))
 
     def mark_none(self, seq: int) -> None:
-        self._entries[_int_seq(seq)] = _Entry(ClipState.NONE)
+        self._put(_int_seq(seq), _Entry(ClipState.NONE))
 
     def mark_ready(
         self,
@@ -69,36 +132,106 @@ class ClipStore:
         duration_ms: float,
         trimmed: bool,
     ) -> None:
-        self._entries[_int_seq(clip.seq)] = _Entry(
-            ClipState.READY,
-            clip=clip,
-            window=window,
-            duration_ms=duration_ms,
-            trimmed=trimmed,
+        seq = _int_seq(clip.seq)
+        expected_name = f"{seq:06d}.{clip.format}"
+        child = direct_child(self._audio_dir, clip.path)
+        if (
+            clip.format not in _CONTENT_TYPES
+            or child is None
+            or child.name != expected_name
+            or not is_safe_directory(self._audio_dir)
+        ):
+            raise ValueError("clip path must be a regular file in the configured audio_dir")
+        try:
+            info = child.lstat()
+        except OSError as exc:
+            raise ValueError(
+                "clip path must be a regular file in the configured audio_dir"
+            ) from exc
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or is_reparse(info)
+            or not stat.S_ISREG(info.st_mode)
+        ):
+            raise ValueError("clip path must be a regular file in the configured audio_dir")
+        self._put(
+            seq,
+            _Entry(
+                ClipState.READY,
+                clip=clip,
+                window=window,
+                duration_ms=duration_ms,
+                trimmed=trimmed,
+            ),
         )
 
     def state(self, seq: int) -> ClipState:
-        entry = self._entries.get(_int_seq(seq))
+        with self._lock:
+            entry = self._entries.get(_int_seq(seq))
         return entry.state if entry is not None else ClipState.NONE
 
     def entry(self, seq: int) -> _Entry | None:
-        return self._entries.get(_int_seq(seq))
+        with self._lock:
+            return self._entries.get(_int_seq(seq))
 
     def serve(self, seq: int) -> ClipHttpResult:
-        entry = self._entries.get(_int_seq(seq))
-        if entry is None or entry.state is ClipState.NONE:
+        stream = self.open_for_http(seq)
+        if stream.status != 200 or stream.handle is None:
+            return ClipHttpResult(stream.status)
+        try:
+            with stream.handle:
+                body = stream.handle.read(self._max_file_bytes + 1)
+        except Exception:  # noqa: BLE001 - clip I/O stays a 404
             return ClipHttpResult(404)
+        finally:
+            stream.handle = None
+        if len(body) > self._max_file_bytes:
+            return ClipHttpResult(404)
+        return ClipHttpResult(
+            200,
+            body=body,
+            content_type=stream.content_type,
+        )
+
+    def open_for_http(self, seq: int) -> ClipHttpStream:
+        """Open one ready clip without following any path component."""
+        with self._lock:
+            entry = self._entries.get(_int_seq(seq))
+        if entry is None or entry.state is ClipState.NONE:
+            return ClipHttpStream(404)
         if entry.state is ClipState.PENDING:
-            return ClipHttpResult(202)
+            return ClipHttpStream(202)
         clip = entry.clip
         if clip is None:
-            return ClipHttpResult(404)
-        try:
-            body = clip.path.read_bytes()
-        except OSError:
-            # Evicted by retention or otherwise gone: indistinguishable 404.
-            return ClipHttpResult(404)
-        return ClipHttpResult(200, body=body, content_type=_CONTENT_TYPES.get(clip.format, "application/octet-stream"))
+            return ClipHttpStream(404)
+        opened = open_bounded_regular(
+            self._audio_dir,
+            clip.path.name,
+            self._max_file_bytes,
+        )
+        if opened is None:
+            return ClipHttpStream(404)
+        handle, length = opened
+        return ClipHttpStream(
+            200,
+            handle=handle,
+            length=length,
+            content_type=_CONTENT_TYPES.get(
+                clip.format,
+                "application/octet-stream",
+            ),
+        )
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def _put(self, seq: int, entry: _Entry) -> None:
+        with self._lock:
+            self._entries[seq] = entry
+            while len(self._entries) > self._max_entries:
+                oldest = next(iter(self._entries))
+                del self._entries[oldest]
 
 
 def _int_seq(seq: object) -> int:

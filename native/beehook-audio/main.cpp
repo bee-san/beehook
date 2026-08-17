@@ -102,6 +102,33 @@ bool write_all(const BYTE* data, std::size_t size) {
     return std::fflush(stdout) == 0;
 }
 
+HRESULT process_loopback_preflight() {
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) return HRESULT_FROM_WIN32(GetLastError());
+    using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+    const auto rtl_get_version = reinterpret_cast<RtlGetVersionFn>(
+        GetProcAddress(ntdll, "RtlGetVersion"));
+    if (!rtl_get_version) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+
+    OSVERSIONINFOW version{};
+    version.dwOSVersionInfoSize = sizeof(version);
+    const LONG version_status = rtl_get_version(&version);
+    if (version_status < 0) return E_FAIL;
+    if (!beehook::process_loopback_build_supported(
+            version.dwMajorVersion,
+            version.dwMinorVersion,
+            version.dwBuildNumber)) {
+        return HRESULT_FROM_WIN32(ERROR_OLD_WIN_VERSION);
+    }
+
+    const HMODULE mmdevapi = LoadLibraryW(L"Mmdevapi.dll");
+    if (!mmdevapi) return HRESULT_FROM_WIN32(GetLastError());
+    const bool have_activation =
+        GetProcAddress(mmdevapi, "ActivateAudioInterfaceAsync") != nullptr;
+    FreeLibrary(mmdevapi);
+    return have_activation ? S_OK : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -113,6 +140,11 @@ int main(int argc, char** argv) {
         return parsed;
     }
 
+    const HRESULT capability = process_loopback_preflight();
+    if (FAILED(capability)) {
+        fatal("unsupported_os", capability);
+        return beehook::EXIT_UNSUPPORTED_OS;
+    }
     if (args.probe) {
         std::fprintf(stderr, "%s\n", beehook::log_line("process_loopback_available").c_str());
         return beehook::EXIT_OK;
@@ -142,8 +174,8 @@ int main(int argc, char** argv) {
     params.ProcessLoopbackParams.TargetProcessId = args.pid;
     // The Windows API offers "include target tree" and "exclude target tree";
     // exclusion means capture everything *except* the target and is never a safe
-    // interpretation of --no-tree. Until a target-only backend exists, both
-    // modes conservatively capture the target tree rather than unrelated apps.
+    // interpretation of --no-tree. The parser rejects that option until a real
+    // target-only backend exists.
     params.ProcessLoopbackParams.ProcessLoopbackMode =
         PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
 

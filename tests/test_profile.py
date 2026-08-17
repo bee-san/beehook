@@ -37,6 +37,25 @@ class TestValidLoad:
         assert len(prof.toml_sha256) == 64
         int(prof.toml_sha256, 16)  # is hex
 
+    def test_standard_encoding_alias_is_stored_canonically(self, profiles_root):
+        pdir = write_profile(
+            profiles_root,
+            "pc-example-steam",
+            minimal_toml(encoding="utf_16_le"),
+        )
+
+        assert load_profile(pdir).hooks[0].encoding == "utf-16-le"
+
+    def test_table_fallback_encoding_is_stored_canonically(self, profiles_root):
+        pdir = write_profile(
+            profiles_root,
+            "pc-example-steam",
+            minimal_toml(encoding="table:game.tbl|mskanji"),
+            extra_files={"game.tbl": "41=A\n"},
+        )
+
+        assert load_profile(pdir).hooks[0].encoding == "table:game.tbl|cp932"
+
 
 class TestManifestValidation:
     @pytest.mark.parametrize(
@@ -78,6 +97,27 @@ class TestManifestValidation:
         with pytest.raises(ProfileError, match="inside the profile directory"):
             load_profile(pdir)
 
+    @pytest.mark.parametrize(
+        ("fallback", "extra_files"),
+        [
+            ("decoder:decoder.py", {"decoder.py": "def decode(*args): return None\n"}),
+            ("table:fallback.tbl", {"fallback.tbl": "41=A\n"}),
+        ],
+        ids=["profile-decoder", "nested-table"],
+    )
+    def test_table_fallback_must_be_a_standard_codec(
+        self, profiles_root, fallback, extra_files
+    ):
+        pdir = write_profile(
+            profiles_root,
+            "pc-example-steam",
+            minimal_toml(encoding=f"table:game.tbl|{fallback}"),
+            extra_files={"game.tbl": "01=<WAIT>\n", **extra_files},
+        )
+
+        with pytest.raises(ProfileError, match="fallback|encoding"):
+            load_profile(pdir)
+
     def test_boolean_hook_fields_refuse_string_values(self, profiles_root):
         hook = '''
         [[hook]]
@@ -91,6 +131,63 @@ class TestManifestValidation:
             minimal_toml(hook_block=hook),
         )
         with pytest.raises(ProfileError, match="big_endian must be a boolean"):
+            load_profile(pdir)
+
+    @pytest.mark.parametrize(
+        "evidence",
+        [
+            "",
+            "\n[[meta.verified_on]]\n",
+            (
+                '\n[[meta.verified_on]]\ndate = "not-a-date"\n'
+                f'by = "tester"\nsha256 = "{VALID_HASH}"\n'
+            ),
+        ],
+        ids=["missing", "empty-entry", "malformed-entry"],
+    )
+    def test_verified_status_requires_structurally_valid_evidence(
+        self, profiles_root, evidence
+    ):
+        body = minimal_toml().replace(
+            'name = "Example Game"',
+            f'name = "Example Game"\nstatus = "verified"{evidence}',
+        )
+        pdir = write_profile(profiles_root, "pc-example-steam", body)
+
+        with pytest.raises(ProfileError, match="verified_on|evidence"):
+            load_profile(pdir)
+
+    def test_verified_status_accepts_complete_evidence(self, profiles_root):
+        evidence = f'''
+        [[meta.verified_on]]
+        date = 2026-08-17
+        by = "tester"
+        sha256 = "{VALID_HASH}"
+        scenes = ["one-line"]
+        beehook = "0.1.0"
+        '''
+        body = minimal_toml().replace(
+            'name = "Example Game"',
+            f'name = "Example Game"\nstatus = "verified"\n{evidence}',
+        )
+        pdir = write_profile(profiles_root, "pc-example-steam", body)
+
+        assert load_profile(pdir).name == "Example Game"
+
+    def test_verified_evidence_date_rejects_a_datetime(self, profiles_root):
+        evidence = f'''
+        [[meta.verified_on]]
+        date = 2026-08-17T12:00:00Z
+        by = "tester"
+        sha256 = "{VALID_HASH}"
+        '''
+        body = minimal_toml().replace(
+            'name = "Example Game"',
+            f'name = "Example Game"\nstatus = "verified"\n{evidence}',
+        )
+        pdir = write_profile(profiles_root, "pc-example-steam", body)
+
+        with pytest.raises(ProfileError, match="date"):
             load_profile(pdir)
 
 

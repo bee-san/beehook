@@ -20,6 +20,7 @@ from typing import Any
 
 from . import SCHEMA_MAX, __version__
 from .diagnostics import DiagnosticCode
+from .egress import CoordinateTier, line_frame
 from .synthetic import run_synthetic_workflow
 
 EXIT_OK = 0
@@ -28,6 +29,11 @@ EXIT_NOT_IMPLEMENTED = 3
 EXIT_SYNTHETIC_FAILED = 4
 
 _ACQUISITION_COMMANDS = ("attach", "hook", "profiles")
+_STUB_HELP = {
+    "attach": "stub; not implemented (live attach exits 3)",
+    "hook": "stub; not implemented (live H-code hook exits 3)",
+    "profiles": "stub; not implemented (profile listing exits 3)",
+}
 _SYNTHETIC_SCENARIOS = (
     "successful_read",
     "partial_read",
@@ -52,7 +58,10 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the argument parser. Kept importable so tests can exercise it."""
     parser = argparse.ArgumentParser(
         prog="beehook",
-        description="OCRless text hooker for Windows PC visual novels (host-side core).",
+        description=(
+            "OCRless text hooker host-side core for Windows PC visual novels; "
+            "live acquisition is not implemented."
+        ),
     )
     parser.add_argument(
         "--version",
@@ -61,17 +70,50 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", metavar="command")
 
-    p_attach = sub.add_parser("attach", help="attach to a running/spawned target (Windows)")
+    p_attach = sub.add_parser(
+        "attach",
+        help=_STUB_HELP["attach"],
+        description=(
+            "Stub command: live target attachment is not implemented in this "
+            "build; a runtime invocation exits with status 3."
+        ),
+    )
     src = p_attach.add_mutually_exclusive_group()
-    src.add_argument("--pid", type=int, help="target process id")
-    src.add_argument("--exe", help="target executable name")
-    p_attach.add_argument("--spawn", action="store_true", help="spawn the target instead")
-    p_attach.add_argument("--clipboard", action="store_true", help="also write committed lines to the clipboard")
+    src.add_argument("--pid", type=int, help="future process selector (stub only)")
+    src.add_argument("--exe", help="future executable selector (stub only)")
+    p_attach.add_argument(
+        "--spawn",
+        action="store_true",
+        help="future spawn mode (stub only)",
+    )
+    p_attach.add_argument(
+        "--clipboard",
+        action="store_true",
+        help="future clipboard mode (stub only)",
+    )
 
-    p_hook = sub.add_parser("hook", help="ad-hoc H-code hook, no profile")
-    p_hook.add_argument("--hcode", required=True, help="an AGTH-style /H… hook code")
+    p_hook = sub.add_parser(
+        "hook",
+        help=_STUB_HELP["hook"],
+        description=(
+            "Stub command: live ad-hoc H-code hooks are not implemented in "
+            "this build; a runtime invocation exits with status 3."
+        ),
+    )
+    p_hook.add_argument(
+        "--hcode",
+        required=True,
+        help="future AGTH-style /H... hook code (stub only)",
+    )
 
-    sub.add_parser("profiles", help="list resolved profiles across the search ranks")
+    sub.add_parser(
+        "profiles",
+        help=_STUB_HELP["profiles"],
+        description=(
+            "Stub command: profile listing is not implemented in this build; "
+            "a runtime invocation exits with status 3."
+        ),
+    )
     sub.add_parser("doctor", help="report environment and package capabilities")
     p_synthetic = sub.add_parser(
         "synthetic",
@@ -105,6 +147,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         if result.success:
             assert result.line is not None
             line = result.line
+            frame = line_frame(
+                process_path="synthetic://Game.exe",
+                line=line,
+                geometry=result.geometry,
+            )
+            expected_tier = (
+                CoordinateTier.NATIVE_AND_OVERLAY
+                if result.geometry is not None
+                else CoordinateTier.TEXT_ONLY
+            )
+            assert frame.tier is expected_tier
+            assert not frame.diagnostics
             _print_json(
                 {
                     "command": "synthetic",
@@ -119,6 +173,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "t_commit_ms": line.t_commit_ms,
                         "warnings": [_diagnostic(item) for item in line.warnings],
                     },
+                    "frame": frame.frame,
                 }
             )
             return EXIT_OK

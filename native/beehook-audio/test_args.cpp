@@ -53,20 +53,30 @@ static void test_parses_pid() {
     CHECK(a.probe == false);
 }
 
-static void test_no_tree_and_overrides() {
+static void test_format_overrides() {
     Args a; std::string err;
-    CHECK(parse({"--pid", "7", "--no-tree", "--rate", "48000", "--channels", "1",
-                 "--include-render"}, a, err) == beehook::EXIT_OK);
-    CHECK(a.tree == false);
+    CHECK(parse({"--pid", "7", "--rate", "48000", "--channels", "1"}, a, err) ==
+          beehook::EXIT_OK);
     CHECK(a.rate == 48000u);
     CHECK(a.channels == 1u);
-    CHECK(a.include_render == true);
 }
 
-static void test_tree_flag_flips_back() {
+static void test_tree_flag_is_explicitly_supported() {
     Args a; std::string err;
-    CHECK(parse({"--pid", "7", "--no-tree", "--tree"}, a, err) == beehook::EXIT_OK);
+    CHECK(parse({"--pid", "7", "--tree"}, a, err) == beehook::EXIT_OK);
     CHECK(a.tree == true);
+}
+
+static void test_rejects_unimplemented_no_tree() {
+    Args a; std::string err;
+    CHECK(parse({"--pid", "7", "--no-tree"}, a, err) == beehook::EXIT_BAD_ARGS);
+    CHECK(err == "unsupported_no_tree");
+}
+
+static void test_rejects_unimplemented_include_render() {
+    Args a; std::string err;
+    CHECK(parse({"--pid", "7", "--include-render"}, a, err) == beehook::EXIT_BAD_ARGS);
+    CHECK(err == "unsupported_include_render");
 }
 
 static void test_probe_needs_no_pid() {
@@ -115,6 +125,25 @@ static void test_rejects_absurd_channel_count() {
     CHECK(err == "too_many_channels");
 }
 
+static void test_rejects_rates_outside_supported_range() {
+    Args low; std::string low_err;
+    CHECK(parse({"--pid", "1", "--rate", "7999"}, low, low_err) ==
+          beehook::EXIT_BAD_ARGS);
+    CHECK(low_err == "unsupported_rate");
+    Args high; std::string high_err;
+    CHECK(parse({"--pid", "1", "--rate", "192001"}, high, high_err) ==
+          beehook::EXIT_BAD_ARGS);
+    CHECK(high_err == "unsupported_rate");
+}
+
+static void test_process_loopback_build_floor() {
+    CHECK(!beehook::process_loopback_build_supported(10u, 0u, 20347u));
+    CHECK(beehook::process_loopback_build_supported(10u, 0u, 20348u));
+    CHECK(beehook::process_loopback_build_supported(10u, 0u, 22621u));
+    CHECK(beehook::process_loopback_build_supported(11u, 0u, 1u));
+    CHECK(!beehook::process_loopback_build_supported(6u, 3u, 9600u));
+}
+
 static void test_format_line_is_exactly_the_frozen_shape() {
     // capture.py's parse_format_line requires event=="format" + int fields.
     CHECK(beehook::format_line(44100, 2) ==
@@ -138,8 +167,10 @@ static void test_bytes_per_frame_is_s16le() {
 int main() {
     test_requires_pid();
     test_parses_pid();
-    test_no_tree_and_overrides();
-    test_tree_flag_flips_back();
+    test_format_overrides();
+    test_tree_flag_is_explicitly_supported();
+    test_rejects_unimplemented_no_tree();
+    test_rejects_unimplemented_include_render();
     test_probe_needs_no_pid();
     test_rejects_non_numeric_pid();
     test_rejects_missing_value();
@@ -147,12 +178,14 @@ int main() {
     test_rejects_zero_rate_or_channels();
     test_rejects_overflowing_number();
     test_rejects_absurd_channel_count();
+    test_rejects_rates_outside_supported_range();
+    test_process_loopback_build_floor();
     test_format_line_is_exactly_the_frozen_shape();
     test_fatal_and_log_lines_are_ndjson();
     test_bytes_per_frame_is_s16le();
 
     if (g_failures == 0) {
-        std::printf("# pass %d\n# fail 0\n", 14);
+        std::printf("# pass %d\n# fail 0\n", 18);
         return 0;
     }
     std::fprintf(stderr, "# fail %d\n", g_failures);

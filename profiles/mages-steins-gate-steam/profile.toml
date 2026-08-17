@@ -15,9 +15,9 @@ known_issues = [
   "measurement pass discrimination is a hook argument the reader cannot see; relies on the idle window",
   "charset.txt ships as a documented placeholder; the full 2895-entry sc3tools table must be dropped in before live use",
 ]
-# status stays unverified until `beehook profiles test` produces an evidence
-# block against the pinned build. This build has NOT been validated live on this
-# host — no proprietary STEINS;GATE executable is available here (see EVIDENCE.md).
+# Keep this unverified until the exact pinned Steam build is tested live on
+# Windows and every requirement in EVIDENCE.md is recorded, including a
+# [[meta.verified_on]] entry. No profile-validation CLI exists in this build.
 status = "unverified"
 
 [target]

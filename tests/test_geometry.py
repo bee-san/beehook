@@ -9,6 +9,9 @@ line grouping, half-open glyph ranges, and producer trust metadata only.
 
 from __future__ import annotations
 
+import math
+import random
+
 import pytest
 
 from beehook.geometry import (
@@ -56,6 +59,74 @@ def test_source_space_from_client_derives_logical_dims_live() -> None:
         client_width=1920, client_height=1080, scale_x=1.5, scale_y=1.5
     )
     assert (space.width, space.height) == (1280, 720)
+
+
+def test_source_space_rounding_matches_javascript_for_positive_half() -> None:
+    space = SourceSpace.from_client(
+        client_width=5, client_height=5, scale_x=2, scale_y=2
+    )
+    assert (space.width, space.height) == (3, 3)
+
+
+@pytest.mark.parametrize(
+    "scale",
+    [0, -1, 16.000001, math.inf, -math.inf, math.nan, True, 10**1000],
+)
+def test_source_space_scale_must_be_finite_positive_and_at_most_16(
+    scale: float,
+) -> None:
+    with pytest.raises(GeometryError):
+        SourceSpace.from_client(
+            client_width=1280,
+            client_height=720,
+            scale_x=scale,
+            scale_y=1.0,
+        )
+
+
+def test_source_space_from_client_accepts_exact_dimension_and_scale_limits() -> None:
+    space = SourceSpace.from_client(
+        client_width=16384,
+        client_height=16384,
+        scale_x=16.0,
+        scale_y=16.0,
+    )
+    assert space == SourceSpace(width=1024, height=1024)
+
+
+def test_source_space_bounds_derived_dimensions_not_scaled_client_pixels() -> None:
+    space = SourceSpace.from_client(
+        client_width=32768,
+        client_height=32768,
+        scale_x=2.0,
+        scale_y=2.0,
+    )
+    assert space == SourceSpace(width=16384, height=16384)
+
+    with pytest.raises(GeometryError, match="derived source dimensions"):
+        SourceSpace.from_client(
+            client_width=32769,
+            client_height=32768,
+            scale_x=2.0,
+            scale_y=2.0,
+        )
+
+
+@pytest.mark.parametrize(
+    ("width", "height"),
+    [(0, 720), (1280, 0), (16385, 720), (1280, 16385), (True, 720)],
+)
+def test_source_space_from_client_rejects_nonpositive_or_oversized_logical_dimensions(
+    width: int,
+    height: int,
+) -> None:
+    with pytest.raises(GeometryError):
+        SourceSpace.from_client(
+            client_width=width,
+            client_height=height,
+            scale_x=1.0,
+            scale_y=1.0,
+        )
 
 
 # --- single horizontal line -------------------------------------------------
@@ -168,6 +239,49 @@ def test_glyphs_on_the_same_row_with_small_jitter_stay_one_line() -> None:
     assert geometry.lines[0].glyph_end == 2
 
 
+@pytest.mark.parametrize(
+    ("delta", "expected_lines"),
+    [(12, 1), (-12, 1), (13, 2), (-13, 2)],
+)
+def test_line_grouping_uses_the_exact_pinned_12px_centre_tolerance(
+    delta: int,
+    expected_lines: int,
+) -> None:
+    glyphs = (
+        GlyphMeasurement(engine_index=0, x=0, y=0, width=1, height=2, text="A"),
+        GlyphMeasurement(
+            engine_index=1, x=1, y=delta, width=1, height=2, text="B"
+        ),
+    )
+
+    geometry = native_geometry(
+        sentence="AB", glyphs=glyphs, space=_space(), integration_id="p"
+    )
+
+    assert len(geometry.lines) == expected_lines
+
+
+def test_line_grouping_boundary_sweep_is_deterministic() -> None:
+    for delta in range(-20, 21):
+        glyphs = (
+            GlyphMeasurement(
+                engine_index=0, x=0, y=100, width=1, height=2, text="A"
+            ),
+            GlyphMeasurement(
+                engine_index=1,
+                x=1,
+                y=100 + delta,
+                width=1,
+                height=2,
+                text="B",
+            ),
+        )
+        geometry = native_geometry(
+            sentence="AB", glyphs=glyphs, space=_space(), integration_id="p"
+        )
+        assert len(geometry.lines) == (1 if abs(delta) <= 12 else 2)
+
+
 # --- negative and intermediate coordinates ----------------------------------
 
 
@@ -185,20 +299,134 @@ def test_negative_logical_coordinates_are_accepted_and_unioned() -> None:
 
 
 def test_intermediate_coordinate_at_boundary_is_accepted() -> None:
-    # A coordinate exactly at the +/-32768 boundary is valid; beyond is refused.
+    # Origins and every derived right/bottom corner remain inside +/-32768.
     ok = native_geometry(
         sentence="Z",
-        glyphs=(GlyphMeasurement(engine_index=0, x=32768, y=-32768, width=1, height=1, text="Z"),),
+        glyphs=(
+            GlyphMeasurement(
+                engine_index=0,
+                x=32767,
+                y=-32768,
+                width=1,
+                height=1,
+                text="Z",
+            ),
+        ),
         space=_space(),
         integration_id="p",
     )
-    assert ok.bounds == (32768, -32768, 1, 1)
+    assert ok.bounds == (32767, -32768, 1, 1)
     with pytest.raises(GeometryError):
         native_geometry(
             sentence="Z",
-            glyphs=(GlyphMeasurement(engine_index=0, x=32769, y=0, width=1, height=1, text="Z"),),
+            glyphs=(
+                GlyphMeasurement(
+                    engine_index=0,
+                    x=32768,
+                    y=0,
+                    width=1,
+                    height=1,
+                    text="Z",
+                ),
+            ),
             space=_space(),
             integration_id="p",
+        )
+
+
+def test_engine_index_is_bounded_to_the_pinned_gsm_capacity() -> None:
+    accepted = native_geometry(
+        sentence="Z",
+        glyphs=(
+            GlyphMeasurement(
+                engine_index=1999, x=0, y=0, width=1, height=1, text="Z"
+            ),
+        ),
+        space=_space(),
+        integration_id="p",
+    )
+    assert accepted.glyphs[0].engine_index == 1999
+
+    with pytest.raises(GeometryError):
+        native_geometry(
+            sentence="Z",
+            glyphs=(
+                GlyphMeasurement(
+                    engine_index=2000, x=0, y=0, width=1, height=1, text="Z"
+                ),
+            ),
+            space=_space(),
+            integration_id="p",
+        )
+
+
+@pytest.mark.parametrize(
+    "glyphs",
+    [
+        (
+            GlyphMeasurement(
+                engine_index=0, x=-32768, y=0, width=1, height=1, text="A"
+            ),
+            GlyphMeasurement(
+                engine_index=1, x=32768, y=0, width=1, height=1, text="B"
+            ),
+        ),
+        (
+            GlyphMeasurement(
+                engine_index=0, x=0, y=-32768, width=1, height=1, text="A"
+            ),
+            GlyphMeasurement(
+                engine_index=1, x=0, y=32768, width=1, height=1, text="B"
+            ),
+        ),
+    ],
+    ids=["line-width-overflow", "geometry-height-overflow"],
+)
+def test_derived_union_bounds_cannot_exceed_gsm_limits(
+    glyphs: tuple[GlyphMeasurement, ...],
+) -> None:
+    with pytest.raises(GeometryError):
+        native_geometry(
+            sentence="AB", glyphs=glyphs, space=_space(), integration_id="p"
+        )
+
+
+def test_seeded_union_and_reading_order_sweep() -> None:
+    rng = random.Random(0xC0FFEE)
+    for _ in range(64):
+        count = rng.randint(1, 40)
+        engine_indices = list(range(count))
+        rng.shuffle(engine_indices)
+        measurements = tuple(
+            GlyphMeasurement(
+                engine_index=engine_index,
+                x=rng.randint(-500, 500),
+                y=100 + rng.randint(-12, 12),
+                width=rng.randint(1, 30),
+                height=10,
+                text=chr(65 + position % 26),
+            )
+            for position, engine_index in enumerate(engine_indices)
+        )
+
+        geometry = native_geometry(
+            sentence="x",
+            glyphs=measurements,
+            space=_space(),
+            integration_id="seeded",
+        )
+
+        assert [glyph.engine_index for glyph in geometry.glyphs] == engine_indices
+        min_x = min(glyph.x for glyph in measurements)
+        min_y = min(glyph.y for glyph in measurements)
+        max_x = max(glyph.x + glyph.width for glyph in measurements)
+        max_y = max(glyph.y + glyph.height for glyph in measurements)
+        assert geometry.bounds == (min_x, min_y, max_x - min_x, max_y - min_y)
+        assert geometry == native_geometry(
+            sentence="x",
+            glyphs=measurements,
+            space=_space(),
+            integration_id="seeded",
         )
 
 
@@ -219,7 +447,7 @@ def test_multi_scalar_glyph_text_is_one_glyph_slot() -> None:
 
 
 def test_astral_plane_glyph_text_is_preserved() -> None:
-    # A supplementary-plane scalar (𠮷, 1 code point, len 1 in Python) round-trips.
+    # A supplementary-plane scalar is two JavaScript UTF-16 code units.
     glyphs = (
         GlyphMeasurement(engine_index=0, x=0, y=0, width=24, height=24, text="\U00020bb7"),
     )
@@ -227,6 +455,96 @@ def test_astral_plane_glyph_text_is_preserved() -> None:
         sentence="\U00020bb7", glyphs=glyphs, space=_space(), integration_id="p"
     )
     assert geometry.glyphs[0].text == "\U00020bb7"
+
+
+def test_glyph_text_limit_is_measured_in_javascript_utf16_code_units() -> None:
+    accepted = native_geometry(
+        sentence="x",
+        glyphs=(
+            GlyphMeasurement(
+                engine_index=0,
+                x=0,
+                y=0,
+                width=1,
+                height=1,
+                text="\U0001f600" * 16,
+            ),
+        ),
+        space=_space(),
+        integration_id="p",
+    )
+    assert accepted.glyphs[0].text == "\U0001f600" * 16
+
+    with pytest.raises(GeometryError, match="32|UTF-16|length"):
+        native_geometry(
+            sentence="x",
+            glyphs=(
+                GlyphMeasurement(
+                    engine_index=0,
+                    x=0,
+                    y=0,
+                    width=1,
+                    height=1,
+                    text="\U0001f600" * 17,
+                ),
+            ),
+            space=_space(),
+            integration_id="p",
+        )
+
+
+def test_integration_id_limit_is_measured_in_javascript_utf16_code_units() -> None:
+    glyph = (
+        GlyphMeasurement(
+            engine_index=0, x=0, y=0, width=1, height=1, text="x"
+        ),
+    )
+    accepted = native_geometry(
+        sentence="x",
+        glyphs=glyph,
+        space=_space(),
+        integration_id="\U0001f600" * 64,
+    )
+    assert accepted.integration_id == "\U0001f600" * 64
+
+    with pytest.raises(GeometryError, match="128|UTF-16|length"):
+        native_geometry(
+            sentence="x",
+            glyphs=glyph,
+            space=_space(),
+            integration_id="\U0001f600" * 65,
+        )
+
+
+@pytest.mark.parametrize(
+    ("text", "units"),
+    [
+        ("A" * 32, 32),
+        ("\U0001f600" * 16, 32),
+        ("A" * 30 + "\U0001f600", 32),
+        ("A" * 31 + "\U0001f600", 33),
+    ],
+)
+def test_utf16_length_boundary_sweep(text: str, units: int) -> None:
+    glyph = GlyphMeasurement(
+        engine_index=0, x=0, y=0, width=1, height=1, text=text
+    )
+    if units <= 32:
+        geometry = native_geometry(
+            sentence="x",
+            glyphs=(glyph,),
+            space=_space(),
+            integration_id="p",
+        )
+        assert geometry.glyphs[0].text == text
+    else:
+        with pytest.raises(GeometryError):
+            native_geometry(
+                sentence="x",
+                glyphs=(glyph,),
+                space=_space(),
+                integration_id="p",
+            )
 
 
 # --- malformed data rejection -----------------------------------------------

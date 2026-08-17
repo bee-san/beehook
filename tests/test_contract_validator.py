@@ -108,7 +108,10 @@ def test_validator_rejects_missing_overlay_line_or_word_box(mutate) -> None:
         lambda p: p["coordinateSpace"].__setitem__("width", 0),
         lambda p: p["coordinateSpace"].__setitem__("kind", "screen-pixels"),
         lambda p: p["glyphs"][0].pop("engineIndex"),
+        lambda p: p["glyphs"][0].__setitem__("engineIndex", 2000),
         lambda p: p["glyphs"][0].__setitem__("width", 0),
+        lambda p: p["bounds"].__setitem__("width", 16385),
+        lambda p: p["lines"][0]["bounds"].__setitem__("height", 16385),
         lambda p: p["lines"][0].pop("glyphEnd"),
     ],
 )
@@ -117,3 +120,35 @@ def test_validator_rejects_bad_native(mutate) -> None:
     mutate(payload)
     with pytest.raises(ContractError):
         validate_native_geometry(payload)
+
+
+def test_validator_uses_javascript_utf16_units_for_bounded_strings() -> None:
+    payload = native_geometry_payload(_geometry())
+    payload["glyphs"][0]["text"] = "\U0001f600" * 16
+    payload["producer"]["integrationId"] = "\U0001f600" * 64
+    validate_native_geometry(payload)
+
+    payload["glyphs"][0]["text"] = "\U0001f600" * 17
+    with pytest.raises(ContractError, match="UTF-16|32"):
+        validate_native_geometry(payload)
+
+    payload = native_geometry_payload(_geometry())
+    payload["producer"]["integrationId"] = "\U0001f600" * 65
+    with pytest.raises(ContractError, match="UTF-16|128"):
+        validate_native_geometry(payload)
+
+
+def test_validator_rejects_derived_rectangle_corners_outside_the_pinned_bound() -> None:
+    payload = overlay_coords_payload(_geometry())
+    rect = payload["lines"][0]["words"][0]["bounding_rect"]
+    rect.update(
+        {
+            "x1": 32768,
+            "x2": 32769,
+            "x3": 32769,
+            "x4": 32768,
+        }
+    )
+
+    with pytest.raises(ContractError, match="32768"):
+        validate_overlay_coords(payload)

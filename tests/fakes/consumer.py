@@ -3,7 +3,7 @@
 This is a *pinned consumer fixture*, not production code and not copied from any
 GPL implementation. It speaks just enough of RFC 6455 (client handshake, read a
 server text frame, send a close) to receive one beehook egress frame, and it
-speaks plain HTTP/1.0 for ``GET /status``. Tests use it to stand in for a
+speaks plain HTTP/1.1 for ``GET /status``. Tests use it to stand in for a
 GSM-style consumer and for an Agent-style four-field consumer.
 """
 
@@ -157,11 +157,11 @@ class FakeGsmConsumer(FakeConsumer):
 
 
 def http_get(host: str, port: int, path: str, *, timeout: float = 5.0) -> dict[str, Any]:
-    """Issue a plain HTTP/1.0 GET and return (status_code, parsed-json-body)."""
+    """Issue a plain HTTP/1.1 GET and return (status_code, parsed-json-body)."""
     sock = socket.create_connection((host, port), timeout=timeout)
     sock.settimeout(timeout)
     try:
-        request = f"GET {path} HTTP/1.0\r\nHost: {host}:{port}\r\n\r\n"
+        request = f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
         sock.sendall(request.encode("ascii"))
         raw = b""
         while True:
@@ -179,14 +179,14 @@ def http_get(host: str, port: int, path: str, *, timeout: float = 5.0) -> dict[s
 
 
 def http_get_raw(host: str, port: int, path: str, *, timeout: float = 5.0) -> dict[str, Any]:
-    """Issue a plain HTTP/1.0 GET and return status + raw body bytes + content-type.
+    """Issue a plain HTTP/1.1 GET and return status + raw body bytes + content-type.
 
     Used for ``GET /clip/{seq}`` where the body is audio, not JSON.
     """
     sock = socket.create_connection((host, port), timeout=timeout)
     sock.settimeout(timeout)
     try:
-        request = f"GET {path} HTTP/1.0\r\nHost: {host}:{port}\r\n\r\n"
+        request = f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
         sock.sendall(request.encode("ascii"))
         raw = b""
         while True:

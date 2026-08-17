@@ -9,6 +9,7 @@ real acquisition layer.
 from __future__ import annotations
 
 import hashlib
+import struct
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,18 +17,53 @@ from tempfile import TemporaryDirectory
 from .assemble import LineAssembler
 from .bounds import BoundsError, clamp_int, format_module_rva
 from .clock import FakeClock
-from .decode import Decoder
+from .decode import load_charset_tables, load_profile_decoder
 from .diagnostics import DiagnosticCode, failure_diagnostic
-from .model import CapturedEvent, DecodedLine, Diagnostic, StreamId
-from .platform import Arch, ModuleInfo, PlatformError, TargetInfo
+from .geometry import GeometryError, NativeTextGeometry, SourceSpace, native_geometry
+from .model import CapturedEvent, Decoded, DecodedLine, Diagnostic, StreamId
+from .platform import Arch, ClientRect, ModuleInfo, PlatformError, TargetInfo
 from .profile import ProfileError, select_profile
+from .reader import ArrayLayout, PollingReader
 
 _SYNTHETIC_BASE = 0x1000_0000
 _MAX_MODULE_SIZE = 0xFFFF_FFFF
 _MAX_PID = 0x7FFF_FFFF
+_SYNTHETIC_MODULE_SIZE = 0x120
+_SYNTHETIC_COUNT_RVA = 0x40
+_SYNTHETIC_CODES_RVA = 0x44
+_SYNTHETIC_METRICS_RVA = 0x60
+_SYNTHETIC_POSITIONS_RVA = 0xD0
+_SYNTHETIC_SCALE_X_RVA = 0x110
+_SYNTHETIC_SCALE_Y_RVA = 0x114
+_SYNTHETIC_CODES = (0x8001, 0x68, 0x65, 0x8000, 0x6C, 0x6C, 0x6F)
+_SYNTHETIC_METRICS = (
+    (0, 0, 0, 0),
+    (0, 0, 17, 24),
+    (0, 0, 13, 24),
+    (0, 0, 0, 0),
+    (0, 0, 19, 24),
+    (0, 0, 11, 24),
+    (0, 0, 23, 24),
+)
+_SYNTHETIC_POSITIONS = (
+    (0, 0),
+    (101, 200),
+    (121, 201),
+    (0, 0),
+    (139, 199),
+    (161, 200),
+    (176, 202),
+)
 _SCENARIO_NAMES = frozenset(
     {"successful_read", "partial_read", "invalid_range", "target_change"}
 )
+
+
+class _SyntheticWindowMetrics:
+    def client_rect(self, *, pid: int) -> ClientRect:
+        if pid != 4242:
+            raise PlatformError("synthetic window belongs to a different process")
+        return ClientRect(1920, 1080)
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,6 +273,7 @@ class SyntheticWorkflowResult:
     success: bool
     line: DecodedLine | None
     diagnostics: tuple[Diagnostic, ...]
+    geometry: NativeTextGeometry | None = None
 
 
 def run_synthetic_scenario(scenario: object) -> SyntheticScenarioResult:
@@ -272,7 +309,12 @@ def partial_read_scenario() -> SyntheticScenario:
 
 def invalid_range_scenario() -> SyntheticScenario:
     target = _scenario_target()
-    return _scenario("invalid_range", target, rva=9, size=5)
+    return _scenario(
+        "invalid_range",
+        target,
+        rva=_SYNTHETIC_MODULE_SIZE - 2,
+        size=5,
+    )
 
 
 def target_change_scenario() -> SyntheticScenario:
@@ -293,7 +335,7 @@ def standard_scenarios() -> tuple[SyntheticScenario, ...]:
 
 
 def run_synthetic_workflow(name: str = "successful_read") -> SyntheticWorkflowResult:
-    """Exercise identity, profile selection, read, decode, and line assembly."""
+    """Exercise identity, profile selection, array reading, decode, and assembly."""
     factories = {
         "successful_read": successful_read_scenario,
         "partial_read": partial_read_scenario,
@@ -321,6 +363,16 @@ def run_synthetic_workflow(name: str = "successful_read") -> SyntheticWorkflowRe
                 executable_name=identity.executable_name,
                 sha256=identity.sha256,
             )
+            hook = profile.hooks[0]
+            decoder = load_profile_decoder(
+                profile.directory,
+                hook.encoding.removeprefix("decoder:"),
+            )
+            tables = load_charset_tables(
+                profile.directory,
+                overrides=None,
+                compounds=None,
+            )
     except (OSError, PlatformError, ProfileError):
         return _workflow_failure(name, DiagnosticCode.IDENTITY)
 
@@ -328,38 +380,106 @@ def run_synthetic_workflow(name: str = "successful_read") -> SyntheticWorkflowRe
     if not probe.success:
         return SyntheticWorkflowResult(name, False, None, probe.diagnostics)
 
-    hook = profile.hooks[0]
+    clock = FakeClock()
     try:
-        payload = scenario.target.read_rva(scenario.module, scenario.rva, scenario.size)
-        clock = FakeClock()
-        event = CapturedEvent(
-            StreamId(hook.hook_id, f"{scenario.module}+0x20"),
-            payload,
-            hook.encoding,
-            clock.now_ms(),
+        reader = PollingReader(
+            memory=scenario.target,
+            window=_SyntheticWindowMetrics(),
+            decoder=decoder,
+            tables=tables,
+            layout=ArrayLayout(
+                module=scenario.module,
+                count_rva=_SYNTHETIC_COUNT_RVA,
+                codes_rva=_SYNTHETIC_CODES_RVA,
+                metrics_rva=_SYNTHETIC_METRICS_RVA,
+                positions_rva=_SYNTHETIC_POSITIONS_RVA,
+                scale_x_rva=_SYNTHETIC_SCALE_X_RVA,
+                scale_y_rva=_SYNTHETIC_SCALE_Y_RVA,
+            ),
+            clock=clock,
+            hook_id=hook.hook_id,
+            encoding=hook.encoding,
+            owns_memory=False,
         )
-        decoded = Decoder().decode(
-            event,
-            single_char=hook.single_char,
-            big_endian=hook.big_endian,
-        )
+        reader_event = reader.snapshot()
     except (PlatformError, TypeError, ValueError):
         return _workflow_failure(name, DiagnosticCode.DECODE)
-    if decoded is None:
+    if reader_event is None:
         return _workflow_failure(name, DiagnosticCode.DECODE)
 
     try:
+        event = CapturedEvent(
+            StreamId(hook.hook_id, f"{scenario.module}+0x20"),
+            reader_event.sentence.encode("utf-8") or b"\0",
+            reader_event.encoding,
+            reader_event.captured_at_ms,
+        )
+        decoded = Decoded(
+            reader_event.sentence,
+            warnings=reader_event.diagnostics,
+        )
         lines = LineAssembler(clock).push(event, decoded, hook.assembly)
     except (TypeError, ValueError):
         return _workflow_failure(name, DiagnosticCode.ASSEMBLY)
     if len(lines) != 1:
         return _workflow_failure(name, DiagnosticCode.ASSEMBLY)
-    return SyntheticWorkflowResult(name, True, lines[0], ())
+    line = lines[0]
+
+    geometry: NativeTextGeometry | None = None
+    coordinate_space = reader_event.coordinate_space
+    if reader_event.glyphs and coordinate_space is not None:
+        try:
+            space = SourceSpace.from_client(
+                client_width=coordinate_space.client_width,
+                client_height=coordinate_space.client_height,
+                scale_x=coordinate_space.scale_x,
+                scale_y=coordinate_space.scale_y,
+            )
+            geometry = native_geometry(
+                sentence=line.text,
+                glyphs=reader_event.glyphs,
+                space=space,
+                integration_id="synthetic-cli",
+            )
+        except GeometryError:
+            geometry = None
+
+    return SyntheticWorkflowResult(
+        name,
+        True,
+        line,
+        reader_event.diagnostics,
+        geometry,
+    )
 
 
 def _write_synthetic_profile(rank: Path, executable_hash: str) -> None:
     profile_dir = rank / "synthetic-cli"
     profile_dir.mkdir()
+    (profile_dir / "charset.txt").write_text(
+        "0065=e\n0068=h\n006c=l\n006f=o\n",
+        encoding="utf-8",
+    )
+    (profile_dir / "decoder.py").write_text(
+        "from beehook.model import Decoded, GlyphMeasurement\n"
+        "\n"
+        "def decode(payload, tables, ctx):\n"
+        "    if len(payload) % 2:\n"
+        "        raise ValueError('synthetic code array must be uint16')\n"
+        "    pieces = []\n"
+        "    glyphs = []\n"
+        "    for index in range(0, len(payload), 2):\n"
+        "        code = int.from_bytes(payload[index:index + 2], 'little')\n"
+        "        if code & 0x8000:\n"
+        "            continue\n"
+        "        text = tables.charset.get(code)\n"
+        "        if text is None:\n"
+        "            raise ValueError('synthetic glyph is unmapped')\n"
+        "        pieces.append(text)\n"
+        "        glyphs.append(GlyphMeasurement(index // 2, 0, 0, 0, 0, text))\n"
+        "    return Decoded(''.join(pieces), tuple(glyphs))\n",
+        encoding="utf-8",
+    )
     (profile_dir / "profile.toml").write_text(
         f'''schema = 1
 id = "synthetic-cli"
@@ -375,13 +495,17 @@ executable_names = ["Game.exe"]
 known_sha256 = ["{executable_hash}"]
 
 [defaults]
-encoding = "cp932"
-max_bytes = 5
+encoding = "decoder:decoder.py"
+max_bytes = 14
 
 [[hook]]
 id = "dialogue"
 resolve = {{ mode = "signature", module = "Game.exe", pattern = "68 65 6c 6c 6f" }}
-max_bytes = 5
+max_bytes = 14
+
+[hook.length]
+mode = "fixed"
+bytes = 14
 
 [hook.assembly]
 mode = "passthrough"
@@ -394,10 +518,39 @@ def _workflow_failure(name: str, code: DiagnosticCode) -> SyntheticWorkflowResul
     return SyntheticWorkflowResult(name, False, None, (failure_diagnostic(code),))
 
 
+def _synthetic_module_bytes() -> bytes:
+    module = bytearray(_SYNTHETIC_MODULE_SIZE)
+    module[:11] = b"hello world"
+    struct.pack_into("<I", module, _SYNTHETIC_COUNT_RVA, len(_SYNTHETIC_CODES))
+    struct.pack_into(
+        f"<{len(_SYNTHETIC_CODES)}H",
+        module,
+        _SYNTHETIC_CODES_RVA,
+        *_SYNTHETIC_CODES,
+    )
+    for index, record in enumerate(_SYNTHETIC_METRICS):
+        struct.pack_into(
+            "<4i",
+            module,
+            _SYNTHETIC_METRICS_RVA + index * 16,
+            *record,
+        )
+    for index, position in enumerate(_SYNTHETIC_POSITIONS):
+        struct.pack_into(
+            "<2i",
+            module,
+            _SYNTHETIC_POSITIONS_RVA + index * 8,
+            *position,
+        )
+    struct.pack_into("<f", module, _SYNTHETIC_SCALE_X_RVA, 1.5)
+    struct.pack_into("<f", module, _SYNTHETIC_SCALE_Y_RVA, 1.5)
+    return bytes(module)
+
+
 def _scenario_target() -> SyntheticTarget:
     return SyntheticTarget(
         module_name="Game.exe",
-        module_bytes=b"hello world",
+        module_bytes=_synthetic_module_bytes(),
         executable_bytes=b"synthetic executable",
         pid=4242,
         arch="ia32",

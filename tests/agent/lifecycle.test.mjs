@@ -53,6 +53,25 @@ test("remove(id) detaches the hook so later calls emit nothing", () => {
   assert.deepEqual(rpc.status().installed, [], "status no longer lists it");
 });
 
+test("remove disables a stale callback before a failing detach", () => {
+  const t = new SyntheticTarget({ arch: "x64" });
+  const entry = t.addExport("TextOut", 0x4970);
+  const buf = t.alloc(16);
+  t.mem.writeBytes(buf, [0x41, 0x00]);
+  const rpc = t.load(cfg([hook()]));
+  const key = entry.toString(16);
+  const attachment = t.interceptor.attachments.get(key);
+  attachment.listener.detach = () => {
+    throw new Error("synthetic detach failure");
+  };
+
+  assert.equal(rpc.remove("h"), true);
+  assert.deepEqual(rpc.status().installed, []);
+  t.fireEnter(entry, { threadId: 1, context: { rcx: buf } });
+
+  assert.equal(t.sendsOfType("text").length, 0);
+});
+
 test("install(descriptor) adds a new hook at runtime and it fires", () => {
   const t = new SyntheticTarget({ arch: "x64" });
   t.addExport("TextOut", 0x4970);
@@ -110,4 +129,23 @@ test("detachAll() removes every listener and reports the count", () => {
   assert.equal(n, 2);
   assert.equal(t.interceptor.attachments.size, 0);
   assert.deepEqual(rpc.status().installed, []);
+});
+
+test("detachAll disables every stale callback before any detach can fail", () => {
+  const t = new SyntheticTarget({ arch: "x64" });
+  const textOut = t.addExport("TextOut", 0x4970);
+  const draw = t.addExport("Draw", 0x5000);
+  const buf = t.alloc(16);
+  t.mem.writeBytes(buf, [0x42, 0x00]);
+  const rpc = t.load(cfg([hook(), hook({ id: "h2", export: "Draw" })]));
+  const stale = t.interceptor.attachments.get(textOut.toString(16));
+  stale.listener.detach = () => {
+    throw new Error("synthetic detach failure");
+  };
+
+  assert.equal(rpc.detachAll(), 2);
+  assert.deepEqual(rpc.status().installed, []);
+  t.fireEnter(textOut, { threadId: 1, context: { rcx: buf } });
+  assert.equal(t.sendsOfType("text").length, 0);
+  assert.equal(t.interceptor.attachments.has(draw.toString(16)), false);
 });

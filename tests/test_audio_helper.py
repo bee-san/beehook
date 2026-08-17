@@ -43,6 +43,11 @@ _CMAKE = _HELPER_DIR / "CMakeLists.txt"
 # Frozen exit codes (mirror of args.h / capture.py) the portable tests rely on.
 _EXIT_UNSUPPORTED_OS = 4
 
+
+def _windows_only_toolchain(platform: str) -> bool:
+    return platform.startswith("win")
+
+
 # The two "non-Windows configuration" tests below compile main.cpp's non-_WIN32
 # stub. That stub is a Linux/mac concept: on a Windows host the only C++ compiler
 # is a Win32 toolchain (the runner's `c++` is MinGW), whose own runtime headers
@@ -51,7 +56,7 @@ _EXIT_UNSUPPORTED_OS = 4
 # Linux/mac CI legs; the real WASAPI main.cpp is proven by the Windows MSVC
 # CMake/CTest job. Skip the stub-compile tests on Windows rather than ask a
 # Win32-only toolchain to do the impossible.
-_IS_WINDOWS = sys.platform.startswith("win")
+_IS_WINDOWS = _windows_only_toolchain(sys.platform)
 
 
 def _cxx() -> str | None:
@@ -76,6 +81,14 @@ def test_helper_sources_present() -> None:
     """Every piece of the helper must exist so the build target is real."""
     for path in (_ARGS_H, _TEST_ARGS, _MAIN, _CMAKE):
         assert path.is_file(), f"missing helper source: {path}"
+
+
+@pytest.mark.parametrize(
+    ("platform", "must_skip"),
+    [("win32", True), ("darwin", False), ("linux", False)],
+)
+def test_non_windows_stub_platform_gate(platform: str, must_skip: bool) -> None:
+    assert _windows_only_toolchain(platform) is must_skip
 
 
 @pytest.mark.skipif(_cxx() is None, reason="no C++ compiler available on this runner")
@@ -152,3 +165,25 @@ def test_main_non_windows_reports_unsupported_os(tmp_path: Path) -> None:
     assert '"event":"fatal"' in run.stderr, f"expected a fatal NDJSON line, got:\n{run.stderr!r}"
     assert '"reason":"unsupported_os"' in run.stderr, f"wrong fatal reason:\n{run.stderr!r}"
     assert run.stdout == "", f"non-Windows helper must not emit PCM, got {run.stdout!r}"
+
+
+@pytest.mark.skipif(_cxx() is None, reason="no C++ compiler available on this runner")
+@pytest.mark.skipif(
+    _IS_WINDOWS,
+    reason="the real Windows probe is built by the MSVC CMake/CTest job",
+)
+def test_probe_fails_closed_off_windows(tmp_path: Path) -> None:
+    cxx = _cxx()
+    assert cxx is not None
+    binary = tmp_path / "beehook-audio"
+    build = _compile(cxx, _MAIN, binary)
+    assert build.returncode == 0, f"main.cpp failed to compile cross-platform:\n{build.stderr}"
+
+    run = subprocess.run(
+        [str(binary), "--probe"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert run.returncode == _EXIT_UNSUPPORTED_OS
+    assert '"reason":"unsupported_os"' in run.stderr

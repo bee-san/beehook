@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+import beehook.egress as egress
 
 from beehook.clock import FakeClock
 from beehook.egress import CoordinateTier, line_frame
@@ -150,3 +152,54 @@ def test_stale_geometry_for_another_sentence_degrades_to_text_only() -> None:
     assert "dict_from_ocr" not in result.frame
     assert result.tier is CoordinateTier.TEXT_ONLY
     assert result.diagnostics[0].code == "geometry-mismatch"
+
+
+def test_text_only_frame_over_message_ceiling_is_rejected_deterministically() -> None:
+    text = "\0" * (1_048_576 // 2)
+    with pytest.raises(ValueError, match="1,048,576"):
+        line_frame(process_path="D:\\games\\Game.exe", line=_line(text))
+
+
+def test_geometry_over_message_ceiling_degrades_to_text_only() -> None:
+    from beehook.geometry import MAX_GLYPHS
+    from beehook.gsm_compat import native_geometry_payload
+    from tests.contract import validate_native_geometry
+
+    glyph_text = "\U0001f600" * 16  # exactly 32 JavaScript UTF-16 code units
+    geometry = native_geometry(
+        sentence="line",
+        glyphs=tuple(
+            GlyphMeasurement(
+                engine_index=index,
+                x=-30000,
+                y=-30000 + (index % 2) * 13,
+                width=4096,
+                height=1,
+                text=glyph_text,
+            )
+            for index in range(MAX_GLYPHS)
+        ),
+        space=SourceSpace(width=16384, height=16384),
+        integration_id="\U0001f600" * 64,  # exactly 128 UTF-16 units
+    )
+    assert len(geometry.lines) == MAX_GLYPHS
+    validate_native_geometry(native_geometry_payload(geometry))
+
+    result = line_frame(
+        process_path="D:\\games\\Game.exe",
+        line=_line("line"),
+        geometry=geometry,
+    )
+    payload = json.dumps(
+        result.frame,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+    assert len(payload) <= egress.MAX_WEBSOCKET_MESSAGE_BYTES
+    assert result.frame["sentence"] == "line"
+    assert "dict_from_ocr" not in result.frame
+    assert "geometry" not in result.frame["beehook"]
+    assert result.tier is CoordinateTier.TEXT_ONLY
+    assert len(result.diagnostics) == 1
+    assert result.diagnostics[0].code == "geometry-frame-too-large"

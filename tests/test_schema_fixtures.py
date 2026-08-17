@@ -48,3 +48,22 @@ def test_shipped_schema_required_keys_match_the_fixtures() -> None:
         assert key in native_fixture, f"native fixture missing schema-required {key}"
     for key in overlay_schema["required"]:
         assert key in overlay_fixture, f"overlay fixture missing schema-required {key}"
+
+
+def test_schema_documents_pin_utf16_string_and_coordinate_limits() -> None:
+    native = _load(SCHEMA_DIR / "gsm_text_geometry_v1.json")
+    overlay = _load(SCHEMA_DIR / "gsm_overlay_coords_v1.json")
+
+    glyph_text = native["properties"]["glyphs"]["items"]["properties"]["text"]
+    integration_id = native["definitions"]["producer"]["properties"]["integrationId"]
+    overlay_integration_id = overlay["properties"]["producer"]["properties"][
+        "integrationId"
+    ]
+    assert glyph_text["x-maxUtf16CodeUnits"] == 32
+    assert integration_id["x-maxUtf16CodeUnits"] == 128
+    assert overlay_integration_id["x-maxUtf16CodeUnits"] == 128
+
+    rect_properties = overlay["definitions"]["rect"]["properties"]
+    for key in ("x1", "y1", "x2", "y2", "x3", "y3", "x4", "y4"):
+        assert rect_properties[key]["minimum"] == -32768
+        assert rect_properties[key]["maximum"] == 32768

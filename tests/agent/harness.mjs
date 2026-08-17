@@ -21,7 +21,13 @@ export const AGENT_PATH = join(HERE, "..", "..", "src", "beehook", "agent", "age
 // A synthetic module laid out in the harness's memory, plus the ability to
 // place export addresses, signature bytes, and readable data ranges.
 export class SyntheticTarget {
-  constructor({ arch = "x64", moduleName = "Game.exe", base = null } = {}) {
+  constructor({
+    arch = "x64",
+    moduleName = "Game.exe",
+    base = null,
+    executableSize = null,
+    executableRanges = null,
+  } = {}) {
     this.arch = arch;
     this.pointerSize = arch === "ia32" ? 4 : 8;
     this.moduleName = moduleName;
@@ -35,11 +41,20 @@ export class SyntheticTarget {
     // when the agent masks them (ia32 modules load low; x64 modules load high).
     if (base === null) base = arch === "ia32" ? 0x00400000n : 0x140000000n;
 
-    // 0x40000 bytes of r-x code for the module, then r-- and rw- data ranges.
+    // 0x40000 bytes for the module, executable by default. Tests can make the
+    // tail non-executable to prove final hook addresses are range-checked.
     this.base = BigInt(base);
     this.moduleSize = 0x40000n;
-    this.mem.addRange(this.base, this.moduleSize, "r-x");
-    this.exports = new Map(); // name -> BigInt absolute address
+    const codeSize = executableSize === null ? this.moduleSize : BigInt(executableSize);
+    this.modules = new Map();
+    this._addModuleRanges(
+      moduleName,
+      this.base,
+      this.moduleSize,
+      codeSize,
+      executableRanges,
+    );
+    this.exports = new Map(); // module + name -> BigInt absolute address
 
     // A scratch data heap for building string/glyph buffers.
     this.heapBase = this.base + 0x100000n; // outside the module on purpose
@@ -55,16 +70,56 @@ export class SyntheticTarget {
   }
 
   // Place raw signature bytes at a module RVA; return the absolute address.
-  placeSignature(rva, byteArray) {
-    const at = this.base + BigInt(rva);
+  placeSignature(rva, byteArray, moduleName = this.moduleName) {
+    const module = this.modules.get(moduleName);
+    if (!module) throw new Error(`module not found: ${moduleName}`);
+    const at = module.base + BigInt(rva);
     this.mem.writeBytes(at, byteArray);
     return at;
   }
 
-  addExport(name, rva) {
-    const at = this.base + BigInt(rva);
-    this.exports.set(name, at);
+  addModule(name, {
+    base,
+    size = 0x40000n,
+    executableSize = size,
+  }) {
+    this._addModuleRanges(name, BigInt(base), BigInt(size), BigInt(executableSize));
+  }
+
+  addExport(name, rva, moduleName = this.moduleName) {
+    const module = this.modules.get(moduleName);
+    if (!module) throw new Error(`module not found: ${moduleName}`);
+    const at = module.base + BigInt(rva);
+    this.exports.set(`${moduleName}\0${name}`, at);
     return at;
+  }
+
+  _addModuleRanges(name, base, size, executableSize, executableRanges = null) {
+    if (executableSize < 0n || executableSize > size) {
+      throw new Error("executable size must fit inside the module");
+    }
+    this.modules.set(name, { name, base, size, path: `C:\\Games\\${name}` });
+    if (executableRanges !== null) {
+      let cursor = 0n;
+      for (const pair of executableRanges) {
+        const offset = BigInt(pair[0]);
+        const rangeSize = BigInt(pair[1]);
+        if (offset < cursor || rangeSize <= 0n || offset + rangeSize > size) {
+          throw new Error("executable ranges must be ordered, disjoint, and fit the module");
+        }
+        if (offset > cursor) {
+          this.mem.addRange(base + cursor, offset - cursor, "r--");
+        }
+        this.mem.addRange(base + offset, rangeSize, "r-x");
+        cursor = offset + rangeSize;
+      }
+      if (cursor < size) this.mem.addRange(base + cursor, size - cursor, "r--");
+      return;
+    }
+    if (executableSize > 0n) this.mem.addRange(base, executableSize, "r-x");
+    if (executableSize < size) {
+      this.mem.addRange(base + executableSize, size - executableSize, "r--");
+    }
   }
 
   // Build the Frida global object graph the agent evaluates against.
@@ -78,12 +133,13 @@ export class SyntheticTarget {
       pointerSize: this.pointerSize,
       pageSize: 4096,
       getModuleByName(name) {
-        if (name !== self.moduleName) throw new Error(`module not found: ${name}`);
+        const module = self.modules.get(name);
+        if (!module) throw new Error(`module not found: ${name}`);
         return {
-          name,
-          base: P(self.base),
-          size: Number(self.moduleSize),
-          path: `C:\\Games\\${name}`,
+          name: module.name,
+          base: P(module.base),
+          size: Number(module.size),
+          path: module.path,
         };
       },
       findModuleByName(name) {
@@ -103,12 +159,12 @@ export class SyntheticTarget {
     };
 
     const Module = {
-      getExportByName(_mod, name) {
-        const at = self.exports.get(name);
+      getExportByName(mod, name) {
+        const at = self.exports.get(`${mod}\0${name}`);
         return at === undefined ? null : P(at);
       },
-      findExportByName(_mod, name) {
-        const at = self.exports.get(name);
+      findExportByName(mod, name) {
+        const at = self.exports.get(`${mod}\0${name}`);
         return at === undefined ? null : P(at);
       },
     };

@@ -7,8 +7,9 @@ closed elsewhere; no code is injected into the target process.
 from __future__ import annotations
 
 import hashlib
-import os
+import ntpath
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
@@ -32,6 +33,40 @@ _READABLE_PROTECTIONS = frozenset({0x02, 0x04, 0x20, 0x40, 0x80})
 _LIST_MODULES_ALL = 0x03
 _TH32CS_SNAPPROCESS = 0x00000002
 _INVALID_HANDLE_VALUE = -1
+_ERROR_NO_MORE_FILES = 18
+
+_GENERIC_READ = 0x80000000
+_GENERIC_WRITE = 0x40000000
+_FILE_SHARE_READ = 0x00000001
+_FILE_SHARE_DELETE = 0x00000004
+_OPEN_EXISTING = 3
+_FILE_ATTRIBUTE_NORMAL = 0x00000080
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+_FILE_FLAG_SEQUENTIAL_SCAN = 0x08000000
+_FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+_EXECUTABLE_ACCESS = _GENERIC_READ
+_EXECUTABLE_SHARE = _FILE_SHARE_READ | _FILE_SHARE_DELETE
+_EXECUTABLE_FLAGS = (
+    _FILE_ATTRIBUTE_NORMAL
+    | _FILE_FLAG_SEQUENTIAL_SCAN
+    | _FILE_FLAG_OPEN_REPARSE_POINT
+)
+
+_IMAGE_FILE_MACHINE_UNKNOWN = 0x0000
+_IMAGE_FILE_MACHINE_I386 = 0x014C
+_IMAGE_FILE_MACHINE_ARMNT = 0x01C4
+_IMAGE_FILE_MACHINE_AMD64 = 0x8664
+_IMAGE_FILE_MACHINE_ARM64 = 0xAA64
+_IMAGE_FILE_MACHINE_IA64 = 0x0200
+
+
+@dataclass(frozen=True, slots=True)
+class _FileIdentity:
+    volume_serial: int
+    file_index: int
+    size: int
+    last_write: int
+    attributes: int
 
 
 def _require_windows(what: str) -> None:
@@ -74,12 +109,41 @@ class _Win32:
         w = self.wintypes
         pointer = c.c_void_p
 
+        class BY_HANDLE_FILE_INFORMATION(c.Structure):
+            _fields_ = [
+                ("dwFileAttributes", w.DWORD),
+                ("ftCreationTime", w.FILETIME),
+                ("ftLastAccessTime", w.FILETIME),
+                ("ftLastWriteTime", w.FILETIME),
+                ("dwVolumeSerialNumber", w.DWORD),
+                ("nFileSizeHigh", w.DWORD),
+                ("nFileSizeLow", w.DWORD),
+                ("nNumberOfLinks", w.DWORD),
+                ("nFileIndexHigh", w.DWORD),
+                ("nFileIndexLow", w.DWORD),
+            ]
+
+        self._BY_HANDLE_FILE_INFORMATION = BY_HANDLE_FILE_INFORMATION
         self.kernel32.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
         self.kernel32.OpenProcess.restype = w.HANDLE
         self.kernel32.CloseHandle.argtypes = [w.HANDLE]
         self.kernel32.CloseHandle.restype = w.BOOL
+        self.kernel32.GetCurrentProcess.argtypes = []
+        self.kernel32.GetCurrentProcess.restype = w.HANDLE
         self.kernel32.IsWow64Process.argtypes = [w.HANDLE, c.POINTER(w.BOOL)]
         self.kernel32.IsWow64Process.restype = w.BOOL
+        try:
+            is_wow64_process2 = self.kernel32.IsWow64Process2
+        except AttributeError:
+            is_wow64_process2 = None
+        if is_wow64_process2 is not None:
+            is_wow64_process2.argtypes = [
+                w.HANDLE,
+                c.POINTER(w.WORD),
+                c.POINTER(w.WORD),
+            ]
+            is_wow64_process2.restype = w.BOOL
+        self._is_wow64_process2 = is_wow64_process2
         self.kernel32.VirtualQueryEx.argtypes = [w.HANDLE, pointer, pointer, c.c_size_t]
         self.kernel32.VirtualQueryEx.restype = c.c_size_t
         self.kernel32.ReadProcessMemory.argtypes = [
@@ -103,6 +167,36 @@ class _Win32:
             c.POINTER(w.DWORD),
         ]
         self.kernel32.QueryFullProcessImageNameW.restype = w.BOOL
+        self.kernel32.CreateFileW.argtypes = [
+            w.LPCWSTR,
+            w.DWORD,
+            w.DWORD,
+            pointer,
+            w.DWORD,
+            w.DWORD,
+            w.HANDLE,
+        ]
+        self.kernel32.CreateFileW.restype = w.HANDLE
+        self.kernel32.GetFileInformationByHandle.argtypes = [
+            w.HANDLE,
+            c.POINTER(BY_HANDLE_FILE_INFORMATION),
+        ]
+        self.kernel32.GetFileInformationByHandle.restype = w.BOOL
+        self.kernel32.GetFinalPathNameByHandleW.argtypes = [
+            w.HANDLE,
+            w.LPWSTR,
+            w.DWORD,
+            w.DWORD,
+        ]
+        self.kernel32.GetFinalPathNameByHandleW.restype = w.DWORD
+        self.kernel32.ReadFile.argtypes = [
+            w.HANDLE,
+            pointer,
+            w.DWORD,
+            c.POINTER(w.DWORD),
+            pointer,
+        ]
+        self.kernel32.ReadFile.restype = w.BOOL
 
         self.psapi.EnumProcessModulesEx.argtypes = [
             w.HANDLE,
@@ -132,8 +226,16 @@ class _Win32:
         self.user32.GetClientRect.restype = w.BOOL
 
     def error(self, operation: str) -> PlatformError:  # pragma: no cover - Windows-only
-        code = self.ctypes.get_last_error()
-        return PlatformError(f"{operation} failed with Win32 error {code}: {self.ctypes.FormatError(code)}")
+        code = self.last_error()
+        detail = " ".join(self.ctypes.FormatError(code).split())
+        suffix = f": {detail}" if detail else ""
+        return PlatformError(f"{operation} failed with Win32 error {code}{suffix}")
+
+    def clear_last_error(self) -> None:  # pragma: no cover - Windows-only
+        self.ctypes.set_last_error(0)
+
+    def last_error(self) -> int:  # pragma: no cover - Windows-only
+        return int(self.ctypes.get_last_error())
 
     def open_process(self, pid: int, rights: int) -> int:  # pragma: no cover - Windows-only
         handle = self.kernel32.OpenProcess(rights, False, pid)
@@ -145,12 +247,151 @@ class _Win32:
         if handle:
             self.kernel32.CloseHandle(handle)
 
+    def process_image_path(self, handle: int) -> str:  # pragma: no cover - Windows-only
+        capacity = 32768
+        buffer = self.ctypes.create_unicode_buffer(capacity)
+        length = self.wintypes.DWORD(capacity)
+        if not self.kernel32.QueryFullProcessImageNameW(
+            handle,
+            0,
+            buffer,
+            self.ctypes.byref(length),
+        ):
+            raise self.error("QueryFullProcessImageNameW")
+        if not buffer.value:
+            raise PlatformError("QueryFullProcessImageNameW returned an empty path")
+        return buffer.value
+
+    def _reject_reparse_components(self, path: str) -> None:  # pragma: no cover - Windows-only
+        candidate = Path(path)
+        current = Path(candidate.anchor)
+        for component in candidate.parts[1:]:
+            current = current / component
+            try:
+                metadata = current.lstat()
+            except OSError as exc:
+                raise PlatformError(
+                    f"cannot inspect target executable path component: {exc}"
+                ) from exc
+            if (
+                getattr(metadata, "st_file_attributes", 0)
+                & _FILE_ATTRIBUTE_REPARSE_POINT
+            ):
+                raise PlatformError(
+                    "target executable path traverses a reparse point"
+                )
+
+    def open_executable(self, path: str) -> int:  # pragma: no cover - Windows-only
+        self._reject_reparse_components(path)
+        handle = self.kernel32.CreateFileW(
+            path,
+            _EXECUTABLE_ACCESS,
+            _EXECUTABLE_SHARE,
+            None,
+            _OPEN_EXISTING,
+            _EXECUTABLE_FLAGS,
+            None,
+        )
+        if not handle or handle in (
+            _INVALID_HANDLE_VALUE,
+            self.ctypes.c_void_p(-1).value,
+        ):
+            raise self.error("CreateFileW")
+        try:
+            self._reject_reparse_components(path)
+        except Exception:
+            self.close_handle(handle)
+            raise
+        return handle
+
+    def file_info(self, handle: int) -> _FileIdentity:  # pragma: no cover - Windows-only
+        info = self._BY_HANDLE_FILE_INFORMATION()
+        if not self.kernel32.GetFileInformationByHandle(
+            handle,
+            self.ctypes.byref(info),
+        ):
+            raise self.error("GetFileInformationByHandle")
+        return _FileIdentity(
+            int(info.dwVolumeSerialNumber),
+            (int(info.nFileIndexHigh) << 32) | int(info.nFileIndexLow),
+            (int(info.nFileSizeHigh) << 32) | int(info.nFileSizeLow),
+            (int(info.ftLastWriteTime.dwHighDateTime) << 32)
+            | int(info.ftLastWriteTime.dwLowDateTime),
+            int(info.dwFileAttributes),
+        )
+
+    def final_path(self, handle: int) -> str:  # pragma: no cover - Windows-only
+        capacity = 32768
+        while capacity <= 1 << 20:
+            buffer = self.ctypes.create_unicode_buffer(capacity)
+            length = self.kernel32.GetFinalPathNameByHandleW(
+                handle,
+                buffer,
+                capacity,
+                0,
+            )
+            if length == 0:
+                raise self.error("GetFinalPathNameByHandleW")
+            if length < capacity:
+                return buffer.value
+            capacity = int(length) + 1
+        raise PlatformError("target executable final path is implausibly long")
+
+    def read_file(self, handle: int, size: int) -> bytes:  # pragma: no cover - Windows-only
+        if size <= 0:
+            return b""
+        buffer = (self.ctypes.c_ubyte * size)()
+        read_count = self.wintypes.DWORD()
+        if not self.kernel32.ReadFile(
+            handle,
+            self.ctypes.byref(buffer),
+            size,
+            self.ctypes.byref(read_count),
+            None,
+        ):
+            raise self.error("ReadFile")
+        return bytes(buffer[: read_count.value])
+
     def process_arch(self, handle: int) -> Arch:  # pragma: no cover - Windows-only
+        if self._is_wow64_process2 is not None:
+            process_machine = self.wintypes.WORD()
+            native_machine = self.wintypes.WORD()
+            if not self._is_wow64_process2(
+                handle,
+                self.ctypes.byref(process_machine),
+                self.ctypes.byref(native_machine),
+            ):
+                raise self.error("IsWow64Process2")
+            machine = (
+                int(native_machine.value)
+                if process_machine.value == _IMAGE_FILE_MACHINE_UNKNOWN
+                else int(process_machine.value)
+            )
+            if machine in (_IMAGE_FILE_MACHINE_I386, _IMAGE_FILE_MACHINE_ARMNT):
+                return "ia32"
+            if machine in (
+                _IMAGE_FILE_MACHINE_AMD64,
+                _IMAGE_FILE_MACHINE_ARM64,
+                _IMAGE_FILE_MACHINE_IA64,
+            ):
+                return "x64"
+            raise PlatformError(
+                f"unsupported Windows process machine type 0x{machine:04x}"
+            )
+
         wow64 = self.wintypes.BOOL()
         if not self.kernel32.IsWow64Process(handle, self.ctypes.byref(wow64)):
             raise self.error("IsWow64Process")
         if wow64.value:
             return "ia32"
+        host_wow64 = self.wintypes.BOOL()
+        if not self.kernel32.IsWow64Process(
+            self.kernel32.GetCurrentProcess(),
+            self.ctypes.byref(host_wow64),
+        ):
+            raise self.error("IsWow64Process")
+        if host_wow64.value:
+            return "x64"
         return "x64" if self.ctypes.sizeof(self.ctypes.c_void_p) == 8 else "ia32"
 
 
@@ -226,7 +467,7 @@ class WindowsProcessMemory:
                 self._handle, handle, buffer, len(buffer)
             ):
                 continue
-            if Path(buffer.value).name.casefold() != name.casefold():
+            if ntpath.basename(buffer.value).casefold() != name.casefold():
                 continue
             info = MODULEINFO()
             if not self._api.psapi.GetModuleInformation(
@@ -234,7 +475,7 @@ class WindowsProcessMemory:
             ):
                 raise self._api.error("GetModuleInformation")
             return ModuleInfo(
-                name=Path(buffer.value).name,
+                name=ntpath.basename(buffer.value),
                 base=int(info.lpBaseOfDll),
                 size=int(info.SizeOfImage),
                 arch=self._api.process_arch(self._handle),
@@ -363,7 +604,10 @@ class WindowsExecutableIdentity:
                 raise self._api.error("Process32FirstW")
             while True:
                 entries.append((int(entry.th32ProcessID), entry.szExeFile))
+                self._api.clear_last_error()
                 if not self._api.kernel32.Process32NextW(snapshot, c.byref(entry)):
+                    if self._api.last_error() != _ERROR_NO_MORE_FILES:
+                        raise self._api.error("Process32NextW")
                     break
         finally:
             self._api.close_handle(snapshot)
@@ -375,7 +619,7 @@ class WindowsExecutableIdentity:
         if (pid is None) == (name is None):
             raise PlatformError("resolve requires exactly one of pid or name")
         if name is not None:
-            if not name or Path(name).name != name:
+            if not name or ntpath.basename(name) != name:
                 raise PlatformError("process name must be a non-empty leaf filename")
             pid = _select_unique_process(self._processes(), name)
         if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
@@ -426,25 +670,94 @@ class WindowsWindowMetrics:
         return max(candidates, key=lambda rect: rect.width * rect.height)
 
 
-def _sha256_file(path: str) -> str:
+def _sha256_handle(api: _Win32, handle: int, expected_size: int) -> str:
     digest = hashlib.sha256()
-    with open(path, "rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
+    remaining = expected_size
+    while remaining:
+        requested = min(remaining, 1024 * 1024)
+        chunk = api.read_file(handle, requested)
+        if not chunk:
+            raise PlatformError(
+                f"truncated executable read: expected {expected_size} bytes"
+            )
+        if len(chunk) > requested:
+            raise PlatformError("ReadFile returned more bytes than requested")
+        digest.update(chunk)
+        remaining -= len(chunk)
     return digest.hexdigest()
 
 
+def _normalized_windows_path(path: str) -> str:
+    if path.startswith("\\\\?\\UNC\\"):
+        path = "\\\\" + path[8:]
+    elif path.startswith("\\\\?\\") or path.startswith("\\??\\"):
+        path = path[4:]
+    return ntpath.normcase(ntpath.normpath(path))
+
+
+def _same_windows_path(left: str, right: str) -> bool:
+    return _normalized_windows_path(left) == _normalized_windows_path(right)
+
+
+def _require_non_reparse(info: _FileIdentity) -> None:
+    if info.attributes & _FILE_ATTRIBUTE_REPARSE_POINT:
+        raise PlatformError("target executable is a reparse point")
+
+
 def _target_info_for_handle(api: _Win32, pid: int, handle: int) -> TargetInfo:
-    """Resolve path/hash/arch from one already-open process handle."""
-    c = api.ctypes
-    capacity = 32768
-    buffer = c.create_unicode_buffer(capacity)
-    length = api.wintypes.DWORD(capacity)
-    if not api.kernel32.QueryFullProcessImageNameW(handle, 0, buffer, c.byref(length)):
-        raise api.error("QueryFullProcessImageNameW")
-    path = os.path.realpath(buffer.value)
+    """Resolve path/hash/arch while holding both process and executable handles."""
+    path_before = api.process_image_path(handle)
+    arch = api.process_arch(handle)
+    executable = api.open_executable(path_before)
     try:
-        digest = _sha256_file(path)
-    except OSError as exc:
-        raise PlatformError(f"cannot hash target executable {path!r}: {exc}") from exc
-    return TargetInfo(pid, path, Path(path).name, api.process_arch(handle), digest)
+        before = api.file_info(executable)
+        _require_non_reparse(before)
+        final_before = api.final_path(executable)
+        if not _same_windows_path(path_before, final_before):
+            raise PlatformError(
+                "target process image path does not match its final path"
+            )
+
+        digest = _sha256_handle(api, executable, before.size)
+
+        after = api.file_info(executable)
+        _require_non_reparse(after)
+        if after != before:
+            raise PlatformError("target executable changed while it was hashed")
+        final_after = api.final_path(executable)
+        if not _same_windows_path(final_before, final_after):
+            raise PlatformError(
+                "target executable final path changed while it was hashed"
+            )
+
+        path_after = api.process_image_path(handle)
+        if not _same_windows_path(path_before, path_after):
+            raise PlatformError(
+                "target process image path changed while identity was resolved"
+            )
+
+        current = api.open_executable(path_after)
+        try:
+            current_info = api.file_info(current)
+            _require_non_reparse(current_info)
+            current_final = api.final_path(current)
+            if current_info != after:
+                raise PlatformError(
+                    "target executable path was replaced during identity resolution"
+                )
+            if not _same_windows_path(final_after, current_final):
+                raise PlatformError(
+                    "target executable final path was replaced during identity resolution"
+                )
+        finally:
+            api.close_handle(current)
+    finally:
+        api.close_handle(executable)
+
+    return TargetInfo(
+        pid,
+        path_before,
+        ntpath.basename(path_before),
+        arch,
+        digest,
+    )

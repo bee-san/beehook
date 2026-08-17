@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "beehook"
 version = "0.1.0"
-description = "OCRless text hooker for Windows PC visual novels — host-side core"
+description = "OCRless Windows visual-novel text hooker host-side core; live acquisition not implemented"
 readme = "README.md"
 requires-python = ">=3.11"
 authors = [{ name = "bee-san" }]
@@ -14,17 +14,20 @@ authors = [{ name = "bee-san" }]
 dependencies = []
 
 [project.optional-dependencies]
-# frida-python is a runtime dependency only for the Windows acquisition path
-# (Cards 2 and 5). The platform-neutral core in this card imports it nowhere,
-# so it stays optional and Linux CI installs without it.
+# frida-python is reserved for the future Windows acquisition coordinator
+# (Cards 2 and 5). The current working CLI imports it nowhere, so it stays
+# optional and the Linux/macOS/Windows test matrix installs without it.
 frida = ["frida>=16"]
-dev = ["pytest>=8", "ruff>=0.6"]
+dev = ["build>=1", "pytest>=8", "ruff>=0.6"]
 
 [project.scripts]
 beehook = "beehook.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/beehook"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"profiles" = "beehook/profiles"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -43,4 +46,3 @@ target-version = "py311"
 # (pycodestyle) and formatting are intentionally left out — the project has
 # never adopted a formatter and forcing one would rewrite unrelated files.
 select = ["F"]
-

@@ -59,7 +59,13 @@
       var size = ptrToNumber(hi.sub(lo));
       if (size <= 0) continue;
       var found = Memory.scanSync(lo, size, pattern);
-      for (var j = 0; j < found.length; j++) hits.push(found[j].address);
+      for (var j = 0; j < found.length; j++) {
+        hits.push({
+          address: found[j].address,
+          rangeBase: rbase,
+          rangeEnd: rend,
+        });
+      }
     }
     return hits;
   }
@@ -77,21 +83,63 @@
       var exp = Module.getExportByName(module.name, hook.export);
       if (!exp || exp.isNull()) throw new Error("export '" + hook.export + "' not found");
       if (hook.exportOffset) exp = exp.add(hook.exportOffset);
+      requireExecutableAddress(exp, module);
       return { address: exp, rva: rvaOf(exp, module), matchCount: 1 };
     }
     if (hook.via === "rva") {
-      var addr = module.base.add(ptr(hook.rva));
+      var offset = boundedRva(hook.rva, module);
+      var addr = module.base.add(offset);
+      requireExecutableAddress(addr, module);
       return { address: addr, rva: rvaOf(addr, module), matchCount: 1 };
     }
     if (hook.via === "signature") {
       var hits = scanUnique(module, hook.pattern);
       if (hits.length === 0) throw new Error("signature not found");
       if (hits.length !== 1) throw new Error("signature ambiguous: " + hits.length + " matches");
-      var entry = hits[0];
+      var hit = hits[0];
+      var entry = hit.address;
       if (hook.entryDelta) entry = entry.add(hook.entryDelta);
+      if (
+        entry.compare(hit.rangeBase) < 0 ||
+        entry.compare(hit.rangeEnd) >= 0
+      ) {
+        throw new Error(
+          "signature entry delta leaves the matching executable range"
+        );
+      }
+      requireExecutableAddress(entry, module);
       return { address: entry, rva: rvaOf(entry, module), matchCount: 1 };
     }
     throw new Error("unknown resolve mode '" + hook.via + "'");
+  }
+
+  function boundedRva(value, module) {
+    var text = String(value);
+    if (!/^0x[0-9a-f]+$/i.test(text)) throw new Error("rva must be hexadecimal");
+    var offset = parseInt(text, 16);
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset >= module.size) {
+      throw new Error("rva is outside module '" + module.name + "'");
+    }
+    return offset;
+  }
+
+  function requireExecutableAddress(address, module) {
+    var moduleEnd = module.base.add(module.size);
+    if (
+      moduleEnd.compare(module.base) <= 0 ||
+      address.compare(module.base) < 0 ||
+      address.compare(moduleEnd) >= 0
+    ) {
+      throw new Error("resolved address is outside module '" + module.name + "'");
+    }
+    var range = Process.findRangeByAddress(address);
+    if (!range || !range.protection || range.protection.indexOf("x") < 0) {
+      throw new Error("resolved address is not in an executable range");
+    }
+    var rangeEnd = range.base.add(range.size);
+    if (address.compare(range.base) < 0 || address.compare(rangeEnd) >= 0) {
+      throw new Error("resolved address is not in an executable range");
+    }
   }
 
   function rvaOf(addr, module) {
@@ -104,7 +152,7 @@
   // ---------------------------------------------------------------------------
   var STATE = {
     module: null,
-    listeners: [], // {id, listener, hook, entry}
+    listeners: [], // {id, listener, hook, entry, disabled}
     installed: [], // ready-inventory entries
   };
 
@@ -130,7 +178,8 @@
       var hook = hooks[i];
       if (hook.enabled === false) continue;
       try {
-        var res = resolve(hook, module);
+        var hookModule = moduleForHook(hook);
+        var res = resolve(hook, hookModule);
         installOne(hook, res);
         installedHooks.push({
           id: hook.id,
@@ -163,12 +212,21 @@
   // Attach an interceptor for one resolved hook. Records the listener keyed by
   // id so the RPC surface can remove exactly one hook (detach cleanup).
   function installOne(hook, res) {
+    var descriptor = {
+      id: hook.id,
+      listener: null,
+      hook: hook,
+      entry: res.address,
+      disabled: false,
+    };
     var listener = Interceptor.attach(res.address, {
       onEnter: function (args) {
-        onEnter(hook, this, args);
+        if (descriptor.disabled) return;
+        onEnter(descriptor, this, args);
       },
     });
-    STATE.listeners.push({ id: hook.id, listener: listener, hook: hook, entry: res.address });
+    descriptor.listener = listener;
+    STATE.listeners.push(descriptor);
   }
 
   function isInstalled(id) {
@@ -178,6 +236,14 @@
     return false;
   }
 
+  function moduleForHook(hook) {
+    var name = typeof hook.module === "undefined" ? CONFIG.module : hook.module;
+    if (typeof name !== "string" || !name) throw new Error("hook module is required");
+    var module = Process.findModuleByName(name);
+    if (!module) throw new Error("hook module not found: " + name);
+    return module;
+  }
+
   // Install one descriptor at runtime (host RPC). Returns {ok, rva?|reason}.
   // Refuses a duplicate id and refuses to run before the module is resolved.
   function rpcInstall(hook) {
@@ -185,7 +251,7 @@
     if (!hook || !hook.id) return { ok: false, reason: "descriptor missing id" };
     if (isInstalled(hook.id)) return { ok: false, reason: "duplicate hook id '" + hook.id + "'" };
     try {
-      var res = resolve(hook, STATE.module);
+      var res = resolve(hook, moduleForHook(hook));
       installOne(hook, res);
       var entry = { id: hook.id, via: hook.via, rva: res.rva, matchCount: res.matchCount };
       STATE.installed.push(entry);
@@ -202,6 +268,7 @@
     for (var i = 0; i < STATE.listeners.length; i++) {
       var l = STATE.listeners[i];
       if (l.id === id) {
+        l.disabled = true;
         try {
           l.listener.detach();
         } catch (e) {
@@ -224,8 +291,11 @@
   function rpcDetachAll() {
     var n = STATE.listeners.length;
     for (var i = 0; i < STATE.listeners.length; i++) {
+      STATE.listeners[i].disabled = true;
+    }
+    for (var j = 0; j < STATE.listeners.length; j++) {
       try {
-        STATE.listeners[i].listener.detach();
+        STATE.listeners[j].listener.detach();
       } catch (e) {
         /* best-effort */
       }
@@ -236,8 +306,10 @@
   }
 
   // Placeholder callback; the text-emission slice implements the real read path.
-  function onEnter(hook, invocation, args) {
+  function onEnter(descriptor, invocation, args) {
+    var hook = descriptor.hook;
     try {
+      if (descriptor.disabled) return;
       var basePtr = resolvePointerSource(hook, invocation);
       if (basePtr === null || basePtr.isNull()) return; // null pointer: nothing to read, no crash
       var strPtr = walkDeref(hook, basePtr);
@@ -256,6 +328,7 @@
 
       var buf = strPtr.readByteArray(length);
       if (!buf) return;
+      if (descriptor.disabled) return;
 
       emit(
         {

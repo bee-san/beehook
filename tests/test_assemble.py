@@ -5,7 +5,7 @@ import pytest
 from beehook.assemble import BoundedEventQueue, LineAssembler
 from beehook.clock import FakeClock
 from beehook.hookspec import Assembly
-from beehook.model import CapturedEvent, Decoded, StreamId
+from beehook.model import CapturedEvent, Decoded, Diagnostic, StreamId
 
 
 STREAM = StreamId("dialogue", "Game.exe+0x1234")
@@ -113,6 +113,36 @@ def test_passthrough_is_also_clamped_to_the_line_bound() -> None:
     assert [warning.code for warning in line.warnings] == ["line-truncated"]
 
 
+def test_line_limits_use_javascript_utf16_units_without_splitting_scalars() -> None:
+    assembler = LineAssembler(FakeClock())
+    config = Assembly(
+        mode="passthrough",
+        max_chars=3,
+        dedupe_consecutive=False,
+    )
+
+    line, = assembler.push(*event("\U0001f600AB"), config)
+
+    assert line.text == "\U0001f600A"
+    assert [warning.code for warning in line.warnings] == ["line-truncated"]
+
+
+def test_accumulate_commits_at_the_utf16_text_boundary() -> None:
+    assembler = LineAssembler(FakeClock())
+    config = Assembly(
+        mode="accumulate",
+        separator="",
+        max_chars=3,
+        dedupe_consecutive=False,
+    )
+
+    assert assembler.push(*event("\U0001f600"), config) == ()
+    line, = assembler.push(*event("A"), config)
+
+    assert line.text == "\U0001f600A"
+    assert line.warnings == ()
+
+
 def test_debounce_fragment_count_is_bounded_even_while_values_replace() -> None:
     assembler = LineAssembler(FakeClock(), max_fragments_per_line=2)
     config = Assembly(mode="debounce", dedupe_consecutive=False)
@@ -163,6 +193,55 @@ def test_suppressed_duplicate_resets_pending_line_idle_deadline() -> None:
     clock.advance(49)
 
     assert [line.text for line in assembler.poll()] == ["same"]
+
+
+def test_config_transition_flushes_old_pending_with_old_metadata_then_keeps_new_event() -> None:
+    clock = FakeClock(10.0)
+    assembler = LineAssembler(clock)
+    old = Assembly(
+        mode="accumulate",
+        idle_ms=100,
+        separator="/",
+        reverse=True,
+        dedupe_consecutive=True,
+    )
+    new = Assembly(
+        mode="passthrough",
+        idle_ms=20,
+        separator="",
+        reverse=False,
+        dedupe_consecutive=True,
+    )
+    warning = Diagnostic(
+        "warn",
+        "old-warning",
+        "belongs to old line",
+        STREAM.hook_id,
+        STREAM.call_site,
+    )
+    first = CapturedEvent(STREAM, b"A", "cp932", 1.0)
+    second = CapturedEvent(STREAM, b"B", "utf-8", 2.0)
+
+    assert assembler.push(first, Decoded("A", warnings=(warning,)), old) == ()
+    clock.advance(5)
+    lines = assembler.push(second, Decoded("B"), new)
+
+    assert [line.text for line in lines] == ["A", "B"]
+    assert lines[0].encoding == "cp932"
+    assert lines[0].warnings == (warning,)
+    assert lines[0].t_first_ms == 10.0
+    assert lines[1].encoding == "utf-8"
+    assert lines[1].t_first_ms == 15.0
+
+
+def test_config_transition_resets_dedupe_even_when_no_line_is_pending() -> None:
+    clock = FakeClock()
+    assembler = LineAssembler(clock)
+    old = Assembly(mode="passthrough", idle_ms=100, dedupe_consecutive=True)
+    new = Assembly(mode="passthrough", idle_ms=101, dedupe_consecutive=True)
+
+    assert [line.text for line in assembler.push(*event("same"), old)] == ["same"]
+    assert [line.text for line in assembler.push(*event("same"), new)] == ["same"]
 
 
 def test_stream_bound_rejects_new_stream_with_typed_relative_diagnostic() -> None:

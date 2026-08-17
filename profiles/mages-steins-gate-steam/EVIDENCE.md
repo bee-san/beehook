@@ -12,8 +12,23 @@ recorded live evidence is the only signal there is.
 running game process are available in this environment. Every value below is
 transcribed from `docs/mages-ocrless-hook-analysis.md` (the pinned RE handoff),
 NOT independently re-derived here. `[meta].status` is therefore `unverified` and
-must stay so until `beehook profiles test` produces an evidence block against the
-pinned build on Windows.
+must stay so until a future operator validates the exact pinned Steam build live
+on Windows and records every requirement below:
+
+- Confirm the installed `Game.exe` matches the pinned SHA-256 and record the
+  game version, date, operator, and beehook version or commit.
+- Read the count/codes, metrics, positions, and render-scale RVAs from that
+  running process; establish the array write order needed by the reader's
+  consistency check.
+- Compare decoded dialogue with the visible game for plain, speaker, ruby,
+  wrapped, choice, backlog, phone-mail, and menu text, including repeated lines
+  and measurement passes.
+- Compare emitted glyph and line rectangles with the visible game at 1280x720
+  and 1920x1080.
+- Add the tested scenes and client sizes to a `[[meta.verified_on]]` entry in
+  `profile.toml`, with its required `date`, `by`, and exact `sha256` fields.
+
+No current beehook CLI command performs this validation or writes that evidence.
 
 The non-invasive Win32 smoke harness is opt-in and requires an operator-selected
 process; it does not imply profile validation:

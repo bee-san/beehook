@@ -6,11 +6,12 @@
 // _WIN32 and only builds on Windows runners.
 //
 // Contract (mirror of src/beehook/audio/capture.py):
-//   argv    beehook-audio --pid <n> [--tree|--no-tree] [--rate R] [--channels C]
-//                         [--include-render] [--probe]
+//   argv    beehook-audio --pid <n> [--tree] [--rate R] [--channels C] [--probe]
+//           --no-tree and --include-render fail closed until implemented.
 //   stdout  raw interleaved PCM, s16le, no header, no framing
-//   stderr  NDJSON, one object per line; the FIRST is always
+//   stderr  NDJSON, one object per line; the FIRST is either a successful
 //           {"event":"format","rate":R,"channels":C,"bits":16}
+//           or a terminal {"event":"fatal","reason":...,"code":...}
 //   stdin   control channel: any close/EOF => stop, flush, exit 0
 //   exit    0 clean | 2 bad args | 3 target gone | 4 unsupported OS
 //           | 5 activation/capture failed | 6 stdout write failed
@@ -25,6 +26,11 @@
 
 namespace beehook {
 
+constexpr std::uint32_t MIN_SAMPLE_RATE = 8000;
+constexpr std::uint32_t MAX_SAMPLE_RATE = 192000;
+constexpr std::uint32_t MAX_CHANNELS = 8;
+constexpr std::uint32_t PROCESS_LOOPBACK_MIN_BUILD = 20348;
+
 // Exit codes are a frozen part of the contract; capture.py maps 2..6 to stable
 // AudioUnavailable reason strings, so these numbers must never be reassigned.
 enum ExitCode : int {
@@ -38,10 +44,10 @@ enum ExitCode : int {
 
 struct Args {
     std::uint32_t pid = 0;      // required
-    bool tree = true;           // --tree (default) / --no-tree: include process tree
+    bool tree = true;           // --tree (default): include process tree
     std::uint32_t rate = 44100; // --rate
     std::uint32_t channels = 2; // --channels
-    bool include_render = false;// --include-render
+    bool include_render = false;// reserved; parser rejects --include-render
     bool probe = false;         // --probe: capability check only, no capture
     bool have_pid = false;      // whether --pid was supplied
 };
@@ -79,9 +85,11 @@ inline int parse_args(int argc, const char* const argv[], Args& out, std::string
         } else if (a == "--tree") {
             out.tree = true;
         } else if (a == "--no-tree") {
-            out.tree = false;
+            err = "unsupported_no_tree";
+            return EXIT_BAD_ARGS;
         } else if (a == "--include-render") {
-            out.include_render = true;
+            err = "unsupported_include_render";
+            return EXIT_BAD_ARGS;
         } else if (a == "--probe") {
             out.probe = true;
         } else {
@@ -98,11 +106,23 @@ inline int parse_args(int argc, const char* const argv[], Args& out, std::string
         err = "bad_format";
         return EXIT_BAD_ARGS;
     }
-    if (out.channels > 8) { // sanity ceiling; no real endpoint exceeds this
+    if (out.rate < MIN_SAMPLE_RATE || out.rate > MAX_SAMPLE_RATE) {
+        err = "unsupported_rate";
+        return EXIT_BAD_ARGS;
+    }
+    if (out.channels > MAX_CHANNELS) {
         err = "too_many_channels";
         return EXIT_BAD_ARGS;
     }
     return EXIT_OK;
+}
+
+inline bool process_loopback_build_supported(
+    std::uint32_t major,
+    std::uint32_t minor,
+    std::uint32_t build) {
+    (void)minor;
+    return major > 10 || (major == 10 && build >= PROCESS_LOOPBACK_MIN_BUILD);
 }
 
 // The FIRST stderr line the host waits for. Exactly this shape (capture.py's
@@ -125,7 +145,8 @@ inline std::string log_line(const std::string& msg) {
 }
 
 // A terminal fatal line carrying a machine reason and an optional HRESULT-like
-// code. The host classifies by exit code, not by parsing this — it is for humans.
+// code. The host parses only the allowlisted reason and exit status; it never
+// exposes the numeric code to diagnostics.
 // The code is a 32-bit HRESULT and is rendered as an *unsigned* value: `long` is
 // only 32 bits on LLP64 Windows, so a high-bit HRESULT (e.g. 0x88890004) would
 // otherwise print as a negative number there while printing positive on LP64

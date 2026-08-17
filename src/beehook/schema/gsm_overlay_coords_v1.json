@@ -22,6 +22,7 @@
     "lines": {
       "type": "array",
       "minItems": 1,
+      "maxItems": 2000,
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -32,6 +33,7 @@
           "words": {
             "type": "array",
             "minItems": 1,
+            "maxItems": 2000,
             "items": {
               "type": "object",
               "additionalProperties": false,
@@ -52,7 +54,12 @@
       "properties": {
         "kind": { "const": "engine-hook" },
         "version": { "const": 1 },
-        "integrationId": { "type": "string", "minLength": 1, "maxLength": 128 }
+        "integrationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxUtf16CodeUnits": 128
+        }
       }
     }
   },
@@ -62,14 +69,14 @@
       "additionalProperties": false,
       "required": ["x1", "y1", "x2", "y2", "x3", "y3", "x4", "y4"],
       "properties": {
-        "x1": { "type": "integer" },
-        "y1": { "type": "integer" },
-        "x2": { "type": "integer" },
-        "y2": { "type": "integer" },
-        "x3": { "type": "integer" },
-        "y3": { "type": "integer" },
-        "x4": { "type": "integer" },
-        "y4": { "type": "integer" }
+        "x1": { "type": "integer", "minimum": -32768, "maximum": 32768 },
+        "y1": { "type": "integer", "minimum": -32768, "maximum": 32768 },
+        "x2": { "type": "integer", "minimum": -32768, "maximum": 32768 },
+        "y2": { "type": "integer", "minimum": -32768, "maximum": 32768 },
+        "x3": { "type": "integer", "minimum": -32768, "maximum": 32768 },
+        "y3": { "type": "integer", "minimum": -32768, "maximum": 32768 },
+        "x4": { "type": "integer", "minimum": -32768, "maximum": 32768 },
+        "y4": { "type": "integer", "minimum": -32768, "maximum": 32768 }
       }
     }
   }

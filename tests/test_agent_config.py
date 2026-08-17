@@ -92,6 +92,14 @@ class TestLengthModes:
         assert d["lenMode"] == "scan"
         assert d["unit"] == 2
 
+    def test_utf16_alias_is_canonicalized_before_unit_selection(self):
+        d = compile_hook_descriptor(
+            _spec(length_mode="strlen", encoding="utf_16_le"), arch="ia32"
+        )
+
+        assert d["encoding"] == "utf-16-le"
+        assert d["unit"] == 2
+
     def test_arg_length_carries_the_signed_length_offset(self):
         d = compile_hook_descriptor(
             _spec(length_mode="arg", length_arg_offset=0xC, encoding="utf-16-le"),
@@ -125,6 +133,19 @@ class TestLeadRanges:
         assert [0x81, 0x9F] in d["leadRanges"]
         assert [0xE0, 0xFC] in d["leadRanges"]
 
+    def test_shift_jis_alias_carries_cp932_dbcs_lead_byte_ranges(self):
+        d = compile_hook_descriptor(
+            _spec(
+                length_mode="single_char",
+                single_char=True,
+                encoding="shift_jis",
+            ),
+            arch="ia32",
+        )
+
+        assert d["encoding"] == "shift_jis"
+        assert d["leadRanges"] == [[0x81, 0x9F], [0xE0, 0xFC]]
+
     def test_utf16_char_has_no_lead_ranges(self):
         d = compile_hook_descriptor(
             _spec(length_mode="single_char", single_char=True, encoding="utf-16-le"),
@@ -147,6 +168,11 @@ class TestDerefAndPadding:
 
 
 class TestResolution:
+    def test_hook_carries_its_resolution_module(self):
+        assert compile_hook_descriptor(_spec(module="helper.dll"), arch="ia32")[
+            "module"
+        ] == "helper.dll"
+
     def test_signature_hook_carries_the_pattern_and_entry_delta(self):
         d = compile_hook_descriptor(
             _spec(resolve="signature", pattern="8b ?? 90", entry_delta=-0x10),
@@ -197,6 +223,7 @@ class TestFullConfig:
         assert cfg["maxTextBytes"] == 8192
         assert isinstance(cfg["hooks"], list)
         assert cfg["hooks"][0]["id"] == "dialogue"
+        assert cfg["hooks"][0]["module"] == "Game.exe"
         assert cfg["hooks"][0]["maxBytes"] == 4096
 
     def test_config_round_trips_through_ascii_json(self):

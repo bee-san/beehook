@@ -8,11 +8,14 @@ age, deterministically.
 
 from __future__ import annotations
 
+import os
 import struct
+import subprocess
 import wave
 from pathlib import Path
 
-
+import pytest
+import beehook.audio.encode as encode_module
 from beehook.audio.encode import (
     OPUS_BITRATE,
     RETAIN_BYTES,
@@ -60,6 +63,58 @@ class TestWavFallback:
         clip = encoder.encode(seq=42, pcm=_pcm(48), fmt=_fmt())
         assert clip.path.name == "000042.wav"
 
+    def test_symlinked_audio_directory_is_rejected_without_touching_external_file(
+        self, tmp_path: Path
+    ):
+        external = tmp_path / "external"
+        external.mkdir()
+        sentinel = external / "000007.wav"
+        sentinel.write_bytes(b"outside")
+        session = tmp_path / "session"
+        session.mkdir()
+        try:
+            (session / "audio").symlink_to(external, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+
+        encoder = ClipEncoder(session_dir=session, ffmpeg=None)
+        assert encoder.encode(seq=7, pcm=_pcm(48), fmt=_fmt()) is None
+        assert sentinel.read_bytes() == b"outside"
+
+    def test_symlinked_session_ancestor_is_rejected_without_external_write(
+        self, tmp_path: Path
+    ):
+        external_parent = tmp_path / "external-parent"
+        external_session = external_parent / "session"
+        external_audio = external_session / "audio"
+        external_audio.mkdir(parents=True)
+        sentinel = external_audio / "000008.wav"
+        sentinel.write_bytes(b"outside")
+        linked_parent = tmp_path / "linked-parent"
+        try:
+            linked_parent.symlink_to(external_parent, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+
+        encoder = ClipEncoder(session_dir=linked_parent / "session", ffmpeg=None)
+        assert encoder.encode(seq=8, pcm=_pcm(48), fmt=_fmt()) is None
+        assert sentinel.read_bytes() == b"outside"
+
+    def test_existing_symlink_clip_leaf_is_never_followed(self, tmp_path: Path):
+        session = tmp_path / "session"
+        audio_dir = session / "audio"
+        audio_dir.mkdir(parents=True)
+        external = tmp_path / "external.wav"
+        external.write_bytes(b"outside")
+        try:
+            (audio_dir / "000009.wav").symlink_to(external)
+        except OSError as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+
+        encoder = ClipEncoder(session_dir=session, ffmpeg=None)
+        assert encoder.encode(seq=9, pcm=_pcm(48), fmt=_fmt()) is None
+        assert external.read_bytes() == b"outside"
+
 
 class TestOpusPath:
     def test_uses_ffmpeg_when_available(self, tmp_path: Path):
@@ -88,6 +143,26 @@ class TestOpusPath:
         clip = encoder.encode(seq=3, pcm=_pcm(48), fmt=_fmt())
         assert clip.format == "wav"
         assert clip.path.exists()
+
+    def test_default_ffmpeg_runner_has_a_finite_timeout(self, monkeypatch):
+        seen: dict[str, object] = {}
+
+        def timed_out(argv, **kwargs):
+            seen.update(kwargs)
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout", 0))
+
+        monkeypatch.setattr(encode_module.subprocess, "run", timed_out)
+
+        assert encode_module._default_runner(["ffmpeg"]) != 0
+        assert isinstance(seen.get("timeout"), (int, float))
+        assert 0 < seen["timeout"] <= 60
+
+    def test_runner_exception_is_contained_as_audio_failure(self, tmp_path: Path):
+        def broken_runner(_argv):
+            raise RuntimeError("runner failed unexpectedly")
+
+        encoder = ClipEncoder(session_dir=tmp_path, ffmpeg="ffmpeg", runner=broken_runner)
+        assert encoder.encode(seq=4, pcm=_pcm(48), fmt=_fmt()) is None
 
 
 class TestDiskFull:
@@ -132,6 +207,36 @@ class TestDiskFull:
         assert list(audio_dir.glob("*.opus")) == []
         assert list(audio_dir.glob("*.wav")) == []
 
+    def test_raw_cleanup_failure_never_escapes_encode(self, tmp_path, monkeypatch):
+        encoder = ClipEncoder(
+            session_dir=tmp_path,
+            ffmpeg="ffmpeg",
+            runner=lambda _argv: 1,
+        )
+
+        def cleanup_failed(self, *args, **kwargs):
+            raise OSError("cleanup failed")
+
+        monkeypatch.setattr(Path, "unlink", cleanup_failed)
+        clip = encoder.encode(seq=12, pcm=_pcm(48), fmt=_fmt())
+        assert clip is not None
+        assert clip.format == "wav"
+
+    def test_wav_failure_and_cleanup_failure_are_both_contained(self, tmp_path, monkeypatch):
+        encoder = ClipEncoder(session_dir=tmp_path, ffmpeg=None)
+        monkeypatch.setattr(
+            encode_module.wave,
+            "open",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(wave.Error("bad wav")),
+        )
+        monkeypatch.setattr(
+            Path,
+            "unlink",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("cleanup failed")),
+        )
+
+        assert encoder.encode(seq=13, pcm=_pcm(48), fmt=_fmt()) is None
+
 
 class TestRetentionSweep:
     def _make_clips(self, audio_dir: Path, count: int, size: int = 16) -> None:
@@ -160,6 +265,45 @@ class TestRetentionSweep:
         self._make_clips(audio_dir, 3)
         assert sweep_retention(audio_dir, max_clips=500, max_bytes=RETAIN_BYTES) == 0
 
+    def test_symlink_clip_is_ignored_and_external_file_is_preserved(self, tmp_path: Path):
+        external = tmp_path / "external.opus"
+        external.write_bytes(b"external-audio")
+        audio_dir = tmp_path / "audio"
+        audio_dir.mkdir()
+        linked = audio_dir / "000000.opus"
+        try:
+            linked.symlink_to(external)
+        except OSError as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+        (audio_dir / "000001.opus").write_bytes(b"real")
+
+        assert sweep_retention(audio_dir, max_clips=1, max_bytes=RETAIN_BYTES) == 0
+        assert linked.is_symlink()
+        assert external.read_bytes() == b"external-audio"
+
+    def test_audio_root_beneath_symlinked_ancestor_is_never_traversed(
+        self, tmp_path: Path
+    ):
+        external_parent = tmp_path / "external-parent"
+        external_audio = external_parent / "audio"
+        self._make_clips(external_audio, 2)
+        sentinel = external_audio / "000000.opus"
+        linked_parent = tmp_path / "linked-parent"
+        try:
+            linked_parent.symlink_to(external_parent, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+
+        assert (
+            sweep_retention(
+                linked_parent / "audio",
+                max_clips=0,
+                max_bytes=0,
+            )
+            == 0
+        )
+        assert sentinel.read_bytes() == b"\x00" * 16
+
 
 class TestSessionDirRetention:
     def test_deletes_session_dirs_older_than_retain_days(self, tmp_path: Path):
@@ -180,3 +324,116 @@ class TestSessionDirRetention:
         assert not old.exists()
         assert new.exists()
         assert removed == 1
+
+    def test_symlink_sessions_root_is_never_followed(self, tmp_path: Path):
+        external_sessions = tmp_path / "external-sessions"
+        old = external_sessions / "old" / "audio"
+        old.mkdir(parents=True)
+        payload = old / "000001.opus"
+        payload.write_bytes(b"outside")
+        old_time = __import__("time").time() - (RETAIN_DAYS + 1) * 86_400
+        os.utime(external_sessions / "old", (old_time, old_time))
+        linked_root = tmp_path / "sessions"
+        try:
+            linked_root.symlink_to(external_sessions, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+
+        from beehook.audio.encode import sweep_old_sessions
+
+        assert sweep_old_sessions(linked_root, keep_days=RETAIN_DAYS) == 0
+        assert payload.read_bytes() == b"outside"
+
+    def test_symlink_session_child_cannot_escape_sessions_dir(self, tmp_path: Path):
+        sessions = tmp_path / "sessions"
+        sessions.mkdir()
+        external = tmp_path / "external-old"
+        external.mkdir()
+        payload = external / "keep.txt"
+        payload.write_text("outside", encoding="utf-8")
+        old_time = __import__("time").time() - (RETAIN_DAYS + 1) * 86_400
+        os.utime(external, (old_time, old_time))
+        linked = sessions / "old-link"
+        try:
+            linked.symlink_to(external, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+
+        from beehook.audio.encode import sweep_old_sessions
+
+        assert sweep_old_sessions(sessions, keep_days=RETAIN_DAYS) == 0
+        assert linked.is_symlink()
+        assert payload.read_text(encoding="utf-8") == "outside"
+
+    def test_sessions_root_beneath_symlinked_ancestor_is_never_traversed(
+        self, tmp_path: Path
+    ):
+        external_parent = tmp_path / "external-parent"
+        old = external_parent / "sessions" / "old"
+        old.mkdir(parents=True)
+        payload = old / "keep.txt"
+        payload.write_text("outside", encoding="utf-8")
+        old_time = __import__("time").time() - (RETAIN_DAYS + 1) * 86_400
+        os.utime(old, (old_time, old_time))
+        linked_parent = tmp_path / "linked-parent"
+        try:
+            linked_parent.symlink_to(external_parent, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+
+        from beehook.audio.encode import sweep_old_sessions
+
+        assert (
+            sweep_old_sessions(
+                linked_parent / "sessions",
+                keep_days=RETAIN_DAYS,
+            )
+            == 0
+        )
+        assert payload.read_text(encoding="utf-8") == "outside"
+
+    def test_old_sessions_are_preserved_without_symlink_safe_rmtree(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        sessions = tmp_path / "sessions"
+        old = sessions / "old"
+        old.mkdir(parents=True)
+        payload = old / "keep.txt"
+        payload.write_text("keep", encoding="utf-8")
+        old_time = __import__("time").time() - (RETAIN_DAYS + 1) * 86_400
+        os.utime(old, (old_time, old_time))
+        monkeypatch.setattr(
+            encode_module.shutil.rmtree,
+            "avoids_symlink_attacks",
+            False,
+            raising=False,
+        )
+
+        from beehook.audio.encode import sweep_old_sessions
+
+        assert sweep_old_sessions(sessions, keep_days=RETAIN_DAYS) == 0
+        assert payload.read_text(encoding="utf-8") == "keep"
+
+    @pytest.mark.skipif(os.name != "nt", reason="Windows junction regression")
+    def test_junction_sessions_root_is_never_followed(self, tmp_path: Path):
+        external = tmp_path / "external-junction-target"
+        old = external / "old"
+        old.mkdir(parents=True)
+        payload = old / "keep.txt"
+        payload.write_text("outside", encoding="utf-8")
+        old_time = __import__("time").time() - (RETAIN_DAYS + 1) * 86_400
+        os.utime(old, (old_time, old_time))
+        junction = tmp_path / "sessions-junction"
+        made = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junction), str(external)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if made.returncode != 0:
+            pytest.skip(f"junction creation unavailable: {made.stderr}")
+
+        from beehook.audio.encode import sweep_old_sessions
+
+        assert sweep_old_sessions(junction, keep_days=RETAIN_DAYS) == 0
+        assert payload.read_text(encoding="utf-8") == "outside"

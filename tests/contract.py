@@ -26,6 +26,7 @@ from typing import Any
 MAX_SPACE_DIMENSION = 16384
 MAX_COORDINATE_MAGNITUDE = 32768
 MAX_GLYPH_DIMENSION = 4096
+MAX_GLYPHS = 2000
 
 
 class ContractError(ValueError):
@@ -41,9 +42,24 @@ def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _require_nonempty_str(obj: dict, key: str, where: str) -> str:
+def _utf16_units(value: str) -> int:
+    return sum(2 if ord(character) > 0xFFFF else 1 for character in value)
+
+
+def _require_nonempty_str(
+    obj: dict,
+    key: str,
+    where: str,
+    *,
+    max_utf16_units: int | None = None,
+) -> str:
     value = obj.get(key)
     _require(isinstance(value, str) and len(value) > 0, f"{where}.{key} must be a non-empty str")
+    if max_utf16_units is not None:
+        _require(
+            _utf16_units(value) <= max_utf16_units,
+            f"{where}.{key} exceeds {max_utf16_units} UTF-16 code units",
+        )
     return value
 
 
@@ -60,7 +76,12 @@ def _require_producer(payload: dict) -> None:
     _require(isinstance(producer, dict), "producer must be an object")
     _require(producer.get("kind") == "engine-hook", "producer.kind must be 'engine-hook'")
     _require(producer.get("version") == 1, "producer.version must be 1")
-    _require_nonempty_str(producer, "integrationId", "producer")
+    _require_nonempty_str(
+        producer,
+        "integrationId",
+        "producer",
+        max_utf16_units=128,
+    )
 
 
 def _validate_clockwise_rect(rect: Any, where: str) -> None:
@@ -96,17 +117,16 @@ def validate_native_geometry(payload: Any) -> None:
 
     glyphs = payload.get("glyphs")
     _require(isinstance(glyphs, list) and len(glyphs) > 0, "glyphs must be a non-empty list")
-    _require(len(glyphs) <= 2000, "glyphs exceeds 2000")
+    _require(len(glyphs) <= MAX_GLYPHS, "glyphs exceeds 2000")
     for i, glyph in enumerate(glyphs):
         where = f"glyphs[{i}]"
         _require(isinstance(glyph, dict), f"{where} must be an object")
-        _require_int_in(glyph, "engineIndex", 0, 1 << 31, where)
+        _require_int_in(glyph, "engineIndex", 0, MAX_GLYPHS - 1, where)
         _require_int_in(glyph, "x", -MAX_COORDINATE_MAGNITUDE, MAX_COORDINATE_MAGNITUDE, where)
         _require_int_in(glyph, "y", -MAX_COORDINATE_MAGNITUDE, MAX_COORDINATE_MAGNITUDE, where)
         _require_int_in(glyph, "width", 1, MAX_GLYPH_DIMENSION, where)
         _require_int_in(glyph, "height", 1, MAX_GLYPH_DIMENSION, where)
-        text = _require_nonempty_str(glyph, "text", where)
-        _require(len(text) <= 32, f"{where}.text exceeds 32")
+        _require_nonempty_str(glyph, "text", where, max_utf16_units=32)
 
     lines = payload.get("lines")
     _require(isinstance(lines, list) and len(lines) > 0, "lines must be a non-empty list")
@@ -127,8 +147,8 @@ def _validate_native_bounds(bounds: Any, where: str) -> None:
     _require(isinstance(bounds, dict), f"{where} must be an object")
     _require_int_in(bounds, "x", -MAX_COORDINATE_MAGNITUDE, MAX_COORDINATE_MAGNITUDE, where)
     _require_int_in(bounds, "y", -MAX_COORDINATE_MAGNITUDE, MAX_COORDINATE_MAGNITUDE, where)
-    _require_int_in(bounds, "width", 1, 1 << 20, where)
-    _require_int_in(bounds, "height", 1, 1 << 20, where)
+    _require_int_in(bounds, "width", 1, MAX_SPACE_DIMENSION, where)
+    _require_int_in(bounds, "height", 1, MAX_SPACE_DIMENSION, where)
 
 
 # --- compatibility gsm_overlay_coords_v1 ------------------------------------

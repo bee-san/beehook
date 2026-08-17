@@ -19,14 +19,18 @@ from .decode import (
     Tables,
     load_charset_tables,
     load_profile_decoder,
+    validate_decoded,
 )
+from .diagnostics import DiagnosticCode, DiagnosticSink
+from .geometry import GeometryError, SourceSpace
 from .model import Diagnostic, GlyphMeasurement
 from .platform.base import Clock, PlatformError, WindowMetrics
 from .profile import select_profile
 
-MAX_CODES = 2000
+MAX_GLYPHS = 2000
+MAX_CODES = MAX_GLYPHS
 MAX_GLYPH_DIMENSION = 4096
-MAX_COORDINATE_MAGNITUDE = 1_000_000
+MAX_COORDINATE_MAGNITUDE = 32_768
 MAX_RENDER_SCALE = 16.0
 
 _MAGES_PROFILE_ID = "mages-steins-gate-steam"
@@ -107,11 +111,15 @@ class PollingReader:
         hook_id: str,
         encoding: str,
         max_retries: int = 3,
+        diagnostic_sink: DiagnosticSink | None = None,
+        owns_memory: bool = False,
     ) -> None:
         if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 1:
             raise ValueError("max_retries must be a positive integer")
         if not hook_id or not encoding:
             raise ValueError("hook_id and encoding must be non-empty")
+        if not isinstance(owns_memory, bool):
+            raise TypeError("owns_memory must be a boolean")
         self._memory = memory
         self._window = window
         self._decoder = decoder
@@ -121,21 +129,44 @@ class PollingReader:
         self._hook_id = hook_id
         self._encoding = encoding
         self._max_retries = max_retries
+        self._diagnostic_sink = (
+            diagnostic_sink if diagnostic_sink is not None else DiagnosticSink()
+        )
+        self._owns_memory = owns_memory
+        self._memory_closed = False
         self._open = True
 
+    @property
+    def diagnostics(self) -> tuple[Diagnostic, ...]:
+        return self._diagnostic_sink.emitted()
+
     def open(self) -> None:
+        if self._memory_closed:
+            raise RuntimeError("owned process-memory resource is closed and cannot reopen")
         self._open = True
 
     def close(self) -> None:
         self._open = False
+        if not self._owns_memory or self._memory_closed:
+            return
+        self._memory_closed = True
+        close = getattr(self._memory, "close", None)
+        if callable(close):
+            close()
 
-    def snapshot(self) -> ReaderEvent:
+    def snapshot(self) -> ReaderEvent | None:
         if not self._open:
             raise RuntimeError("polling reader is closed")
 
         for _attempt in range(self._max_retries):
             first_count = self._read_u32(self._layout.count_rva)
-            count = min(first_count, self._layout.capacity, MAX_CODES)
+            if first_count > min(self._layout.capacity, MAX_GLYPHS):
+                self._diagnostic_sink.report_failure(
+                    DiagnosticCode.BOUNDS,
+                    hook_id=self._hook_id,
+                )
+                return None
+            count = first_count
             try:
                 first_arrays = self._read_arrays(count)
             except PlatformError:
@@ -183,12 +214,21 @@ class PollingReader:
         positions_raw: bytes,
         scale_x: float,
         scale_y: float,
-    ) -> ReaderEvent:
-        decoded = self._decoder.decode(
-            codes_raw,
-            self._tables,
-            DecodeContext(hook_id=self._hook_id, encoding=self._encoding),
-        )
+    ) -> ReaderEvent | None:
+        try:
+            decoded = validate_decoded(
+                self._decoder.decode(
+                    codes_raw,
+                    self._tables,
+                    DecodeContext(hook_id=self._hook_id, encoding=self._encoding),
+                ),
+                decoder_name=getattr(self._decoder, "name", "reader decoder"),
+            )
+        except Exception:
+            self._diagnostic_sink.report_failure(
+                DiagnosticCode.DECODE, hook_id=self._hook_id
+            )
+            return None
         diagnostics = list(decoded.warnings)
 
         try:
@@ -198,6 +238,12 @@ class PollingReader:
             rect = self._window.client_rect(pid=module_pid(self._memory, module))
             if rect.width <= 0 or rect.height <= 0:
                 raise PlatformError("client rect must be positive")
+            SourceSpace.from_client(
+                client_width=rect.width,
+                client_height=rect.height,
+                scale_x=scale_x,
+                scale_y=scale_y,
+            )
             space = CoordinateSpace(
                 kind="scaled-window-client",
                 client_width=rect.width,
@@ -208,7 +254,7 @@ class PollingReader:
             measurements = self._merge_measurements(
                 decoded.glyph_text, metrics_raw, positions_raw, count
             )
-        except PlatformError as exc:
+        except (GeometryError, PlatformError) as exc:
             diagnostics.append(
                 Diagnostic(
                     "warn",
@@ -241,17 +287,28 @@ class PollingReader:
         for glyph in glyph_text:
             index = glyph.engine_index
             if not 0 <= index < count:
-                continue
+                raise PlatformError(
+                    f"glyph engine index {index!r} is outside the snapshot"
+                )
             metric_offset = index * self._layout.metric_stride
             position_offset = index * self._layout.position_stride
             _ink, _field, width, height = struct.unpack_from("<4i", metrics_raw, metric_offset)
             x, y = struct.unpack_from("<2i", positions_raw, position_offset)
-            width = _clamp_dimension(width)
-            height = _clamp_dimension(height)
-            x = _clamp_signed(x, MAX_COORDINATE_MAGNITUDE)
-            y = _clamp_signed(y, MAX_COORDINATE_MAGNITUDE)
-            if width == 0 or height == 0:
-                continue
+            if not (
+                1 <= width <= MAX_GLYPH_DIMENSION
+                and 1 <= height <= MAX_GLYPH_DIMENSION
+                and -MAX_COORDINATE_MAGNITUDE <= x <= MAX_COORDINATE_MAGNITUDE
+                and -MAX_COORDINATE_MAGNITUDE <= y <= MAX_COORDINATE_MAGNITUDE
+                and -MAX_COORDINATE_MAGNITUDE
+                <= x + width
+                <= MAX_COORDINATE_MAGNITUDE
+                and -MAX_COORDINATE_MAGNITUDE
+                <= y + height
+                <= MAX_COORDINATE_MAGNITUDE
+            ):
+                raise PlatformError(
+                    f"glyph measurement at engine index {index} is outside validated bounds"
+                )
             result.append(
                 GlyphMeasurement(
                     engine_index=index,
@@ -331,32 +388,36 @@ def create_mages_reader(
             executable_name=attached.executable_name,
             sha256=attached.sha256,
         )
+        if profile.id != _MAGES_PROFILE_ID:
+            raise PlatformError(
+                f"profile {profile.id!r} is not supported by the MAGES array reader"
+            )
+        hook = next(
+            (item for item in profile.hooks if item.hook_id == "dialogue"),
+            None,
+        )
+        if hook is None or not hook.encoding.startswith("decoder:"):
+            raise PlatformError("MAGES profile lacks its dialogue decoder hook")
+
+        decoder_file = hook.encoding.removeprefix("decoder:")
+        decoder = load_profile_decoder(profile.directory, decoder_file)
+        tables = load_charset_tables(profile.directory, overrides=None)
+        return PollingReader(
+            memory=memory,
+            window=window or WindowsWindowMetrics(),
+            decoder=decoder,
+            tables=tables,
+            layout=ArrayLayout(module=profile.module, **_MAGES_LAYOUT_RVAS),
+            clock=clock or MonotonicClock(),
+            hook_id=hook.hook_id,
+            encoding=hook.encoding,
+            owns_memory=True,
+        )
     except Exception:
         close = getattr(memory, "close", None)
         if callable(close):
             close()
         raise
-    if profile.id != _MAGES_PROFILE_ID:
-        raise PlatformError(
-            f"profile {profile.id!r} is not supported by the MAGES array reader"
-        )
-    hook = next((item for item in profile.hooks if item.hook_id == "dialogue"), None)
-    if hook is None or not hook.encoding.startswith("decoder:"):
-        raise PlatformError("MAGES profile lacks its dialogue decoder hook")
-
-    decoder_file = hook.encoding.removeprefix("decoder:")
-    decoder = load_profile_decoder(profile.directory, decoder_file)
-    tables = load_charset_tables(profile.directory, overrides=None)
-    return PollingReader(
-        memory=memory,
-        window=window or WindowsWindowMetrics(),
-        decoder=decoder,
-        tables=tables,
-        layout=ArrayLayout(module=profile.module, **_MAGES_LAYOUT_RVAS),
-        clock=clock or MonotonicClock(),
-        hook_id=hook.hook_id,
-        encoding=hook.encoding,
-    )
 
 
 def module_pid(memory: Any, module: Any) -> int:
@@ -365,11 +426,3 @@ def module_pid(memory: Any, module: Any) -> int:
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         raise PlatformError(f"target pid is unavailable for module {module.name!r}")
     return pid
-
-
-def _clamp_dimension(value: int) -> int:
-    return max(0, min(value, MAX_GLYPH_DIMENSION))
-
-
-def _clamp_signed(value: int, magnitude: int) -> int:
-    return max(-magnitude, min(value, magnitude))

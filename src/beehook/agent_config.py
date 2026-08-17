@@ -20,7 +20,7 @@ stay host-line + 1.
 from __future__ import annotations
 
 from .hcode import HCodeError, register_for_offset
-from .hookspec import HookSpec, validate_hookspec
+from .hookspec import HookSpec, canonical_encoding, validate_hookspec
 
 __all__ = [
     "AgentConfigError",
@@ -36,15 +36,14 @@ _MAX_TEXT_BYTES_CEILING = 65536
 # codec"). Keyed by the closed encoding-label set the profile may declare.
 _LEAD_RANGES: dict[str, list[list[int]]] = {
     "cp932": [[0x81, 0x9F], [0xE0, 0xFC]],
+    "shift_jis": [[0x81, 0x9F], [0xE0, 0xFC]],
     "cp936": [[0x81, 0xFE]],
     "cp949": [[0x81, 0xFE]],
     "cp950": [[0x81, 0xFE]],
 }
 
 # Encodings whose code unit is two bytes. Everything else is a byte stream.
-_TWO_BYTE_ENCODINGS = frozenset(
-    {"utf-16-le", "utf-16-be", "utf16le", "utf16be", "codes-u16le", "codes-u16be"}
-)
+_TWO_BYTE_ENCODINGS = frozenset({"utf-16", "utf-16-le", "utf-16-be"})
 
 
 class AgentConfigError(ValueError):
@@ -53,7 +52,7 @@ class AgentConfigError(ValueError):
 
 def _code_unit(encoding: str) -> int:
     """Return the byte width of one code unit for a declared encoding label."""
-    return 2 if encoding.casefold() in _TWO_BYTE_ENCODINGS else 1
+    return 2 if encoding in _TWO_BYTE_ENCODINGS else 1
 
 
 def compile_hook_descriptor(spec: HookSpec, *, arch: str) -> dict:
@@ -68,11 +67,13 @@ def compile_hook_descriptor(spec: HookSpec, *, arch: str) -> dict:
     except Exception as exc:  # HookSpecError is a ValueError subclass
         raise AgentConfigError(f"{spec.hook_id}: invalid hook spec: {exc}") from exc
 
-    unit = _code_unit(spec.encoding)
+    encoding = canonical_encoding(spec.encoding)
+    unit = _code_unit(encoding)
     descriptor: dict = {
         "id": spec.hook_id,
         "enabled": True,
-        "encoding": spec.encoding,
+        "module": spec.module,
+        "encoding": encoding,
         "unit": unit,
         "deref": [int(d) for d in spec.deref],
         "padding": int(spec.padding),
@@ -109,7 +110,7 @@ def compile_hook_descriptor(spec: HookSpec, *, arch: str) -> dict:
         descriptor["lenMode"] = "scan"
         descriptor["nulRun"] = int(spec.null_terminators)
 
-    lead = _LEAD_RANGES.get(spec.encoding.casefold(), [])
+    lead = _LEAD_RANGES.get(encoding, [])
     if lead and unit == 1:
         descriptor["leadRanges"] = [list(pair) for pair in lead]
 

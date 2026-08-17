@@ -18,6 +18,66 @@ def _minimal(**over):
     return HookSpec(**base)
 
 
+def _with_integer_field(name: str, value: object) -> HookSpec:
+    if name == "rva":
+        return HookSpec(
+            hook_id="dialogue",
+            resolve="rva",
+            module="Game.exe",
+            rva=value,
+            has_hash_pin=True,
+        )
+    if name == "export_offset":
+        return HookSpec(
+            hook_id="dialogue",
+            resolve="export",
+            module="Game.exe",
+            export="TextOut",
+            export_offset=value,
+        )
+    if name == "length_arg_offset":
+        return _minimal(length_mode="arg", length_arg_offset=value)
+    if name == "fixed_bytes":
+        return _minimal(length_mode="fixed", fixed_bytes=value)
+    if name == "deref":
+        return _minimal(deref=(value,))
+    if name == "filter_accepted":
+        return _minimal(filter_accepted=(value,))
+    if name == "assembly_idle_ms":
+        return _minimal(assembly=Assembly(idle_ms=value))
+    if name == "assembly_max_chars":
+        return _minimal(assembly=Assembly(max_chars=value))
+    return _minimal(**{name: value})
+
+
+@pytest.mark.parametrize("bad_value", [True, 1.5], ids=["bool", "float"])
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "entry_delta",
+        "rva",
+        "export_offset",
+        "data_offset",
+        "deref",
+        "padding",
+        "length_arg_offset",
+        "fixed_bytes",
+        "null_terminators",
+        "max_bytes",
+        "filter_mode_arg",
+        "filter_accepted",
+        "min_chars",
+        "assembly_idle_ms",
+        "assembly_max_chars",
+    ],
+)
+def test_target_driving_integer_fields_reject_bool_and_float(
+    field_name: str, bad_value: object
+) -> None:
+    with pytest.raises(HookSpecError):
+        validate_hookspec(_with_integer_field(field_name, bad_value))
+
+
 class TestValidResolves:
     def test_signature_hookspec_validates(self):
         spec = _minimal()
@@ -49,6 +109,18 @@ class TestResolveConstraints:
         spec = HookSpec(hook_id="x", resolve="rva", module="Game.exe",
                         rva=0x1000, has_hash_pin=False)
         with pytest.raises(HookSpecError):
+            validate_hookspec(spec)
+
+    def test_rva_hash_pin_must_be_an_actual_boolean(self):
+        spec = HookSpec(
+            hook_id="x",
+            resolve="rva",
+            module="Game.exe",
+            rva=0x1000,
+            has_hash_pin="false",
+        )
+
+        with pytest.raises(HookSpecError, match="has_hash_pin.*boolean"):
             validate_hookspec(spec)
 
     def test_rva_without_rva_value_rejected(self):
@@ -120,6 +192,10 @@ class TestOffsetsAndBounds:
         with pytest.raises(HookSpecError):
             validate_hookspec(_minimal(padding=4097))
 
+    def test_unknown_encoding_is_rejected(self):
+        with pytest.raises(HookSpecError, match="encoding"):
+            validate_hookspec(_minimal(encoding="not-a-real-python-codec"))
+
 
 class TestLengthMode:
     def test_arg_mode_requires_offset(self):
@@ -179,6 +255,11 @@ class TestFilterAndAssembly:
     def test_assembly_separator_length_capped(self):
         with pytest.raises(HookSpecError):
             validate_hookspec(_minimal(assembly=Assembly(separator="x" * 9)))
+
+    def test_assembly_separator_uses_javascript_utf16_length(self):
+        validate_hookspec(_minimal(assembly=Assembly(separator="😀" * 4)))
+        with pytest.raises(HookSpecError):
+            validate_hookspec(_minimal(assembly=Assembly(separator="😀" * 5)))
 
     def test_assembly_max_chars_range(self):
         with pytest.raises(HookSpecError):

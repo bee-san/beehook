@@ -9,9 +9,12 @@ bounds-checks every field before the spec is used to install a hook (D16).
 
 from __future__ import annotations
 
+import codecs
 import re
 from dataclasses import dataclass, field
 from typing import Literal
+
+from ._text import utf16_code_units
 
 Resolve = Literal["signature", "rva", "export"]
 LengthMode = Literal["strlen", "arg", "single_char", "fixed"]
@@ -78,6 +81,40 @@ class HookSpec:
     origin: str = ""
 
 
+def _require_int(value: object, name: str, hook_id: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise HookSpecError(f"{hook_id}: {name} must be an integer")
+
+
+def canonical_encoding(encoding: object) -> str:
+    """Return Python's canonical codec name while preserving profile resources."""
+    if not isinstance(encoding, str) or not encoding:
+        raise HookSpecError("encoding must be a non-empty string")
+    if encoding.startswith("decoder:"):
+        if not encoding.removeprefix("decoder:"):
+            raise HookSpecError("decoder encoding must name a resource")
+        return encoding
+    if encoding.startswith("table:"):
+        table, separator, fallback = encoding.removeprefix("table:").partition("|")
+        if not table:
+            raise HookSpecError("table encoding must name a resource")
+        if not separator:
+            return encoding
+        if not fallback:
+            raise HookSpecError("table encoding fallback must name a codec")
+        try:
+            fallback = codecs.lookup(fallback).name
+        except LookupError as exc:
+            raise HookSpecError(
+                f"unknown table fallback encoding {fallback!r}"
+            ) from exc
+        return f"table:{table}|{fallback}"
+    try:
+        return codecs.lookup(encoding).name
+    except LookupError as exc:
+        raise HookSpecError(f"unknown encoding {encoding!r}") from exc
+
+
 def validate_hookspec(spec: HookSpec) -> None:
     """Raise HookSpecError if any field is out of bounds.
 
@@ -91,6 +128,37 @@ def validate_hookspec(spec: HookSpec) -> None:
         raise HookSpecError(f"{hid}: module is required")
     if any(separator in spec.module for separator in ("/", "\\", ":")):
         raise HookSpecError(f"{hid}: module must be a module name, not a path")
+    if not isinstance(spec.has_hash_pin, bool):
+        raise HookSpecError(f"{hid}: has_hash_pin must be a boolean")
+    try:
+        canonical_encoding(spec.encoding)
+    except HookSpecError as exc:
+        raise HookSpecError(f"{hid}: {exc}") from exc
+
+    for name, value in (
+        ("entry_delta", spec.entry_delta),
+        ("export_offset", spec.export_offset),
+        ("data_offset", spec.data_offset),
+        ("padding", spec.padding),
+        ("null_terminators", spec.null_terminators),
+        ("max_bytes", spec.max_bytes),
+        ("filter_mode_arg", spec.filter_mode_arg),
+        ("min_chars", spec.min_chars),
+        ("assembly.idle_ms", spec.assembly.idle_ms),
+        ("assembly.max_chars", spec.assembly.max_chars),
+    ):
+        _require_int(value, name, hid)
+    for name, value in (
+        ("rva", spec.rva),
+        ("length_arg_offset", spec.length_arg_offset),
+        ("fixed_bytes", spec.fixed_bytes),
+    ):
+        if value is not None:
+            _require_int(value, name, hid)
+    for value in spec.deref:
+        _require_int(value, "deref element", hid)
+    for value in spec.filter_accepted:
+        _require_int(value, "filter_accepted element", hid)
 
     # --- resolve mode ---
     if spec.resolve == "signature":
@@ -111,9 +179,7 @@ def validate_hookspec(spec: HookSpec) -> None:
         if not spec.has_hash_pin:
             # A fixed rva on an unpinned build reads arbitrary memory (D6).
             raise HookSpecError(f"{hid}: rva resolve requires a known_sha256 hash pin")
-        if isinstance(spec.rva, bool) or not isinstance(spec.rva, int) or not (
-            0 <= spec.rva <= 0xFFFF_FFFF_FFFF
-        ):
+        if not (0 <= spec.rva <= 0xFFFF_FFFF_FFFF):
             raise HookSpecError(f"{hid}: rva must be an integer in 0..0xffffffffffff")
         if spec.entry_delta != 0:
             raise HookSpecError(f"{hid}: entry_delta is only valid for signature resolve")
@@ -137,16 +203,12 @@ def validate_hookspec(spec: HookSpec) -> None:
     if spec.length_mode == "arg":
         if spec.length_arg_offset is None:
             raise HookSpecError(f"{hid}: length_mode 'arg' requires length_arg_offset")
-        if isinstance(spec.length_arg_offset, bool) or not isinstance(
-            spec.length_arg_offset, int
-        ) or abs(spec.length_arg_offset) > 0x1000:
+        if abs(spec.length_arg_offset) > 0x1000:
             raise HookSpecError(f"{hid}: |length_arg_offset| must be <= 0x1000")
     if spec.length_mode == "fixed":
         if spec.fixed_bytes is None:
             raise HookSpecError(f"{hid}: length_mode 'fixed' requires fixed_bytes")
-        if isinstance(spec.fixed_bytes, bool) or not isinstance(spec.fixed_bytes, int) or not (
-            1 <= spec.fixed_bytes <= 65536
-        ):
+        if not (1 <= spec.fixed_bytes <= 65536):
             raise HookSpecError(f"{hid}: fixed_bytes must be in 1..65536")
     if not (1 <= spec.null_terminators <= 4):
         raise HookSpecError(f"{hid}: null_terminators must be in 1..4")
@@ -174,7 +236,15 @@ def validate_hookspec(spec: HookSpec) -> None:
         raise HookSpecError(f"{hid}: unknown assembly mode {a.mode!r}")
     if not (1 <= a.idle_ms <= 10000):
         raise HookSpecError(f"{hid}: assembly.idle_ms must be in 1..10000")
-    if len(a.separator) > 8:
+    if not isinstance(a.separator, str):
+        raise HookSpecError(f"{hid}: assembly.separator must be a string")
+    try:
+        separator_units = utf16_code_units(a.separator, stop_after=8)
+    except ValueError as exc:
+        raise HookSpecError(
+            f"{hid}: assembly.separator contains invalid Unicode"
+        ) from exc
+    if separator_units > 8:
         raise HookSpecError(f"{hid}: assembly.separator must be <= 8 chars")
     if not (1 <= a.max_chars <= 100000):
         raise HookSpecError(f"{hid}: assembly.max_chars must be in 1..100000")

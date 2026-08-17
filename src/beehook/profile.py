@@ -2,22 +2,32 @@
 
 from __future__ import annotations
 
-import codecs
 import datetime
 import hashlib
+from importlib import resources
+import os
 import re
+import stat
+import sys
 import tomllib
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Iterable, Literal
 
 from . import SCHEMA_MAX
-from .hookspec import Assembly, HookSpec, HookSpecError, validate_hookspec
+from .hookspec import (
+    Assembly,
+    HookSpec,
+    HookSpecError,
+    canonical_encoding,
+    validate_hookspec,
+)
 
 Arch = Literal["ia32", "x64"]
 _ID_RE = re.compile(r"^[a-z0-9._-]+$")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _MAX_RVA = 0xFFFF_FFFF_FFFF
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
 _TOP_FIELDS = {"schema", "id", "engine", "meta", "target", "defaults", "hook", "geometry", "audio"}
 _META_FIELDS = {
@@ -56,6 +66,127 @@ class Profile:
     directory: Path
     toml_sha256: str
     rank: int = -1
+
+
+def _absolute_path(path: Path) -> Path:
+    """Make a path absolute without resolving any links or reparse points."""
+    return Path(os.path.abspath(os.fspath(path)))
+
+
+def _is_reparse(metadata: os.stat_result) -> bool:
+    return stat.S_ISLNK(metadata.st_mode) or bool(
+        getattr(metadata, "st_file_attributes", 0)
+        & _FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _inspect_path_components(
+    path: Path,
+    *,
+    name: str,
+    allow_missing: bool,
+) -> tuple[Path, os.stat_result | None]:
+    """lstat every existing component and reject all link-like traversal."""
+    absolute = _absolute_path(path)
+    anchor = Path(absolute.anchor)
+    current = anchor
+    components = absolute.parts[1:]
+    paths = [anchor]
+    for component in components:
+        current = current / component
+        paths.append(current)
+
+    for component_path in paths:
+        try:
+            metadata = component_path.lstat()
+        except FileNotFoundError:
+            if allow_missing:
+                return absolute, None
+            raise ProfileError(f"{name} does not exist: {component_path}") from None
+        except OSError as exc:
+            raise ProfileError(
+                f"cannot inspect {name} component {component_path}: {exc}"
+            ) from exc
+        if _is_reparse(metadata):
+            containment = (
+                " inside the profile directory" if "resource" in name else ""
+            )
+            raise ProfileError(
+                f"{name}{containment} must not traverse a symbolic link or "
+                f"reparse point: "
+                f"{component_path}"
+            )
+        if component_path != absolute and not stat.S_ISDIR(metadata.st_mode):
+            raise ProfileError(
+                f"{name} ancestor must be a directory: {component_path}"
+            )
+    return absolute, metadata
+
+
+def _validated_directory(
+    path: Path,
+    *,
+    name: str,
+    allow_missing: bool,
+) -> Path:
+    _, metadata = _inspect_path_components(
+        path,
+        name=name,
+        allow_missing=allow_missing,
+    )
+    if metadata is None:
+        return path
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise ProfileError(f"{name} must be a directory: {path}")
+    return path
+
+
+def packaged_profiles_root() -> Path:
+    """Return the validated profile root installed inside the beehook package."""
+    resource = resources.files("beehook").joinpath("profiles")
+    try:
+        root = Path(resource)
+    except TypeError as exc:
+        raise ProfileError(
+            "packaged profiles require a normal filesystem wheel installation"
+        ) from exc
+    return _validated_directory(
+        root,
+        name="packaged profiles root",
+        allow_missing=False,
+    )
+
+
+def profile_search_roots(
+    config_root: str | Path | None = None,
+) -> tuple[Path, Path]:
+    """Return user then packaged profile roots with deterministic precedence.
+
+    On Windows, the default config root is ``%APPDATA%``. Tests and non-Windows
+    callers must provide the equivalent root explicitly.
+    """
+    if config_root is None:
+        if sys.platform != "win32":
+            raise ProfileError(
+                "config_root is required outside Windows when resolving profile roots"
+            )
+        appdata = os.environ.get("APPDATA")
+        if not appdata:
+            raise ProfileError("APPDATA is required when resolving profile roots")
+        config = Path(appdata)
+    else:
+        config = Path(config_root)
+
+    _validated_directory(config, name="profile config root", allow_missing=False)
+    current = config
+    for component in ("beehook", "profiles"):
+        current = current / component
+        _validated_directory(
+            current,
+            name="user profiles root",
+            allow_missing=True,
+        )
+    return current, packaged_profiles_root()
 
 
 def _mapping(value: object, name: str) -> dict[str, Any]:
@@ -109,46 +240,197 @@ def _int_tuple(value: object, name: str) -> tuple[int, ...]:
     return tuple(_int(item, f"{name} element") for item in value)
 
 
-def _resource(profile_dir: Path, resource: str, name: str) -> Path:
+def _normalized_resource_name(resource: str, name: str) -> str:
     if not resource:
         raise ProfileError(f"{name} must name a file inside the profile directory")
-    posix = PurePosixPath(resource)
+    if "\x00" in resource:
+        raise ProfileError(f"{name} must name a file inside the profile directory")
+    normalized = resource.replace("\\", "/")
+    posix = PurePosixPath(normalized)
     windows = PureWindowsPath(resource)
-    candidate = Path(resource)
     if (
         posix.is_absolute()
         or windows.is_absolute()
         or bool(windows.drive)
+        or bool(windows.root)
         or ".." in posix.parts
         or ".." in windows.parts
+        or any(":" in part for part in posix.parts)
+        or not posix.parts
     ):
         raise ProfileError(f"{name} must name a file inside the profile directory")
-    try:
-        root = profile_dir.resolve(strict=True)
-        resolved = (profile_dir / candidate).resolve(strict=True)
-    except OSError as exc:
-        raise ProfileError(f"{name} resource does not exist: {resource}") from exc
-    if not resolved.is_relative_to(root):
-        raise ProfileError(f"{name} must name a file inside the profile directory")
-    if not resolved.is_file():
+    return posix.as_posix()
+
+
+def _resource(
+    profile_dir: Path,
+    resource: str,
+    name: str,
+    *,
+    required: bool = True,
+) -> Path | None:
+    normalized = _normalized_resource_name(resource, name)
+    root = _absolute_path(profile_dir)
+    _validated_directory(root, name="profile directory", allow_missing=False)
+    candidate = root.joinpath(*PurePosixPath(normalized).parts)
+    _, metadata = _inspect_path_components(
+        candidate,
+        name=f"{name} resource",
+        allow_missing=not required,
+    )
+    if metadata is None:
+        return None
+    if not stat.S_ISREG(metadata.st_mode):
         raise ProfileError(f"{name} resource does not exist: {resource}")
-    return resolved
+    return candidate
 
 
-def _validate_encoding(profile_dir: Path, encoding: str) -> None:
+def _file_object_identity(metadata: os.stat_result) -> tuple[int, int]:
+    return int(metadata.st_dev), int(metadata.st_ino)
+
+
+def _stable_file_metadata(metadata: os.stat_result) -> tuple[int, ...]:
+    return (
+        int(metadata.st_dev),
+        int(metadata.st_ino),
+        stat.S_IFMT(metadata.st_mode),
+        int(metadata.st_size),
+        int(getattr(metadata, "st_mtime_ns", int(metadata.st_mtime * 1_000_000_000))),
+        int(getattr(metadata, "st_ctime_ns", int(metadata.st_ctime * 1_000_000_000))),
+        int(getattr(metadata, "st_file_attributes", 0)),
+    )
+
+
+def _open_regular_file(path: Path) -> int:
+    file_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    if os.name != "posix" or not hasattr(os, "O_NOFOLLOW"):
+        return os.open(
+            path,
+            file_flags | getattr(os, "O_NOINHERIT", 0),
+        )
+
+    directory_flags = (
+        os.O_RDONLY
+        | os.O_DIRECTORY
+        | os.O_NOFOLLOW
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    current_fd = os.open(path.anchor, directory_flags)
+    try:
+        for component in path.parts[1:-1]:
+            next_fd = os.open(
+                component,
+                directory_flags,
+                dir_fd=current_fd,
+            )
+            os.close(current_fd)
+            current_fd = next_fd
+        return os.open(
+            path.name,
+            file_flags | os.O_NOFOLLOW,
+            dir_fd=current_fd,
+        )
+    finally:
+        os.close(current_fd)
+
+
+def _read_resource(
+    profile_dir: Path,
+    resource: str,
+    name: str,
+    *,
+    required: bool = True,
+    max_bytes: int | None = None,
+) -> tuple[Path, bytes] | None:
+    if max_bytes is not None and (
+        isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1
+    ):
+        raise ValueError("max_bytes must be a positive integer")
+    path = _resource(
+        profile_dir,
+        resource,
+        name,
+        required=required,
+    )
+    if path is None:
+        return None
+    _, before = _inspect_path_components(
+        path,
+        name=f"{name} resource",
+        allow_missing=False,
+    )
+    assert before is not None
+    if max_bytes is not None and before.st_size > max_bytes:
+        raise ProfileError(
+            f"{name} resource {resource!r} exceeds the {max_bytes}-byte limit"
+        )
+    try:
+        descriptor = _open_regular_file(path)
+    except OSError as exc:
+        raise ProfileError(
+            f"cannot safely open {name} resource {resource!r}; "
+            f"symbolic link, reparse point, or path changed: {exc}"
+        ) from exc
+
+    try:
+        stream = open(descriptor, "rb", closefd=True)
+    except OSError as exc:
+        os.close(descriptor)
+        raise ProfileError(
+            f"cannot safely read {name} resource {resource!r}: {exc}"
+        ) from exc
+    try:
+        with stream:
+            opened_before = os.fstat(stream.fileno())
+            if _is_reparse(opened_before) or not stat.S_ISREG(opened_before.st_mode):
+                raise ProfileError(f"{name} resource must be a regular non-reparse file")
+            if _file_object_identity(before) != _file_object_identity(opened_before):
+                raise ProfileError(f"{name} resource changed while it was opened")
+            data = stream.read() if max_bytes is None else stream.read(max_bytes + 1)
+            if max_bytes is not None and len(data) > max_bytes:
+                raise ProfileError(
+                    f"{name} resource {resource!r} exceeds the {max_bytes}-byte limit"
+                )
+            opened_after = os.fstat(stream.fileno())
+    except OSError as exc:
+        raise ProfileError(
+            f"cannot safely read {name} resource {resource!r}: {exc}"
+        ) from exc
+
+    _, after = _inspect_path_components(
+        path,
+        name=f"{name} resource",
+        allow_missing=False,
+    )
+    assert after is not None
+    if (
+        _stable_file_metadata(opened_before) != _stable_file_metadata(opened_after)
+        or _file_object_identity(opened_after) != _file_object_identity(after)
+        or _stable_file_metadata(opened_after) != _stable_file_metadata(after)
+    ):
+        raise ProfileError(f"{name} resource changed while it was read")
+    return path, data
+
+
+def _validate_encoding(profile_dir: Path, encoding: str) -> str:
     if encoding.startswith("decoder:"):
-        _resource(profile_dir, encoding.removeprefix("decoder:"), "decoder")
-        return
+        resource = _normalized_resource_name(
+            encoding.removeprefix("decoder:"),
+            "decoder",
+        )
+        _resource(profile_dir, resource, "decoder")
+        return f"decoder:{resource}"
     if encoding.startswith("table:"):
         table_and_fallback = encoding.removeprefix("table:").split("|", 1)
-        _resource(profile_dir, table_and_fallback[0], "table")
+        resource = _normalized_resource_name(table_and_fallback[0], "table")
+        _resource(profile_dir, resource, "table")
+        encoding = f"table:{resource}"
         if len(table_and_fallback) == 2:
-            _validate_encoding(profile_dir, table_and_fallback[1])
-        return
+            encoding = f"{encoding}|{table_and_fallback[1]}"
     try:
-        codecs.lookup(encoding)
-    except LookupError as exc:
-        raise ProfileError(f"unknown encoding {encoding!r}") from exc
+        return canonical_encoding(encoding)
+    except HookSpecError as exc:
+        raise ProfileError(str(exc)) from exc
 
 
 def _parse_rva(value: object) -> int:
@@ -180,14 +462,24 @@ def _validate_meta(meta: dict[str, Any]) -> str:
     for field in ("game_version", "contributors", "known_issues", "credits"):
         if field in meta:
             _string_tuple(meta[field], f"meta.{field}")
-    if "status" in meta and meta["status"] not in ("verified", "unverified", "deprecated"):
+    status = meta.get("status")
+    if status is not None and status not in ("verified", "unverified", "deprecated"):
         raise ProfileError("meta.status must be 'verified', 'unverified', or 'deprecated'")
     verified = meta.get("verified_on", [])
     if not isinstance(verified, list):
         raise ProfileError("meta.verified_on must be an array of tables")
+    if status == "verified" and not verified:
+        raise ProfileError("meta.status 'verified' requires meta.verified_on evidence")
     for index, item in enumerate(verified):
         entry = _mapping(item, f"meta.verified_on[{index}]")
         _reject_unknown(entry, _VERIFIED_FIELDS, f"meta.verified_on[{index}]")
+        required = {"date", "by", "sha256"}
+        missing = sorted(required - set(entry))
+        if missing:
+            raise ProfileError(
+                f"meta.verified_on[{index}] is missing required evidence field "
+                f"{missing[0]!r}"
+            )
         for field in ("game_version", "by", "beehook"):
             if field in entry:
                 _nonempty_str(entry[field], f"meta.verified_on[{index}].{field}")
@@ -195,11 +487,23 @@ def _validate_meta(meta: dict[str, Any]) -> str:
             _nonempty_str(entry["sha256"], f"meta.verified_on[{index}].sha256")
         ):
             raise ProfileError(f"meta.verified_on[{index}].sha256 must be 64 hexadecimal characters")
-        if "date" in entry and not isinstance(entry["date"], (str, datetime.date)):
+        date_value = entry["date"]
+        if isinstance(date_value, str):
+            try:
+                datetime.date.fromisoformat(date_value)
+            except ValueError as exc:
+                raise ProfileError(
+                    f"meta.verified_on[{index}].date must be an ISO date"
+                ) from exc
+        elif type(date_value) is not datetime.date:
             raise ProfileError(f"meta.verified_on[{index}].date must be a date")
         for field in ("scenes", "clients"):
             if field in entry:
-                _string_tuple(entry[field], f"meta.verified_on[{index}].{field}")
+                _string_tuple(
+                    entry[field],
+                    f"meta.verified_on[{index}].{field}",
+                    nonempty=True,
+                )
     return name
 
 
@@ -264,8 +568,13 @@ def _load_hook(
     if "bytes" in length and length_mode != "fixed":
         raise ProfileError("hook.length.bytes is only valid for fixed length mode")
 
-    encoding = _nonempty_str(hook.get("encoding", defaults.get("encoding", "cp932")), "hook.encoding")
-    _validate_encoding(profile_dir, encoding)
+    encoding = _validate_encoding(
+        profile_dir,
+        _nonempty_str(
+            hook.get("encoding", defaults.get("encoding", "cp932")),
+            "hook.encoding",
+        ),
+    )
 
     assembly = Assembly(
         mode=_nonempty_str(assembly_data.get("mode", "passthrough"), "hook.assembly.mode"),
@@ -331,12 +640,20 @@ def _load_hook(
 
 def load_profile(profile_dir: str | Path) -> Profile:
     """Load and validate one profile directory without resolving target memory."""
-    directory = Path(profile_dir)
-    if directory.is_symlink():
-        raise ProfileError("profile directory must not be a symbolic link")
+    directory = _absolute_path(Path(profile_dir))
+    _validated_directory(
+        directory,
+        name="profile directory",
+        allow_missing=False,
+    )
     try:
-        manifest = _resource(directory, "profile.toml", "profile.toml")
-        raw_bytes = manifest.read_bytes()
+        loaded_manifest = _read_resource(
+            directory,
+            "profile.toml",
+            "profile.toml",
+        )
+        assert loaded_manifest is not None
+        _manifest, raw_bytes = loaded_manifest
         data = tomllib.loads(raw_bytes.decode("utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise ProfileError(f"cannot load profile.toml in {directory}: {exc}") from exc
@@ -379,8 +696,11 @@ def load_profile(profile_dir: str | Path) -> Profile:
 
     defaults = _mapping(root.get("defaults", {}), "defaults")
     _reject_unknown(defaults, _DEFAULT_FIELDS, "defaults")
-    default_encoding = _nonempty_str(defaults.get("encoding", "cp932"), "defaults.encoding")
-    _validate_encoding(directory, default_encoding)
+    default_encoding = _validate_encoding(
+        directory,
+        _nonempty_str(defaults.get("encoding", "cp932"), "defaults.encoding"),
+    )
+    defaults = {**defaults, "encoding": default_encoding}
     _int(defaults.get("max_bytes", 4096), "defaults.max_bytes")
     _validate_capabilities(root)
 
@@ -406,19 +726,33 @@ def load_profile(profile_dir: str | Path) -> Profile:
         executable_names=executable_names,
         known_sha256=known_sha256,
         hooks=hooks,
-        directory=directory.resolve(),
+        directory=directory,
         toml_sha256=hashlib.sha256(raw_bytes).hexdigest(),
     )
 
 
 def _profiles_in(rank: Path) -> Iterable[Profile]:
-    if not rank.is_dir():
-        return ()
-    return (
-        load_profile(child)
-        for child in sorted(rank.iterdir(), key=lambda path: path.name)
-        if child.is_dir() and (child / "profile.toml").is_file()
+    root = _validated_directory(
+        rank,
+        name="profile search root",
+        allow_missing=True,
     )
+    if not root.exists():
+        return ()
+    try:
+        children = sorted(root.iterdir(), key=lambda path: path.name)
+    except OSError as exc:
+        raise ProfileError(f"cannot enumerate profile search root {root}: {exc}") from exc
+
+    profiles: list[Profile] = []
+    for child in children:
+        if child.is_symlink():
+            raise ProfileError(
+                f"profile search root must not contain symbolic links: {child}"
+            )
+        if child.is_dir() and (child / "profile.toml").is_file():
+            profiles.append(load_profile(child))
+    return tuple(profiles)
 
 
 def executable_sha256(executable_path: str | Path) -> str:

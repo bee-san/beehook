@@ -10,7 +10,7 @@ space (client rect + scales), and emits one normalized internal ``ReaderEvent``.
 
 Every property that a live Windows session would exercise — torn reads, a
 retry limit, a short/unreadable region, a target that exits mid-poll, an
-oversized count clamp, signed positions, an invalid scale, and geometry
+oversized count refusal, signed positions, an invalid scale, and geometry
 failure never suppressing decoded text — is a deterministic Linux test here,
 driven by the ``tests.fakes.memory`` doubles that satisfy the reader's narrow
 module-relative protocols.
@@ -21,11 +21,12 @@ frozen in ``docs/mages-ocrless-hook-analysis.md`` Stage 5.
 
 from __future__ import annotations
 
-
+import random
 import pytest
 
 from beehook.clock import FakeClock
-from beehook.decode import load_charset_tables, load_profile_decoder
+from beehook.decode import ProfileDecoder, load_charset_tables, load_profile_decoder
+from beehook.model import Decoded
 from beehook.platform.base import PlatformError
 from beehook.reader import (
     ArrayLayout,
@@ -78,13 +79,13 @@ def _memory_with(count: int, codes: list[int],
 
 
 def _reader(mem: FakeArrayMemory, window: FakeWindowMetrics | None = None,
-            **kwargs) -> PollingReader:
+            decoder: ProfileDecoder | None = None, **kwargs) -> PollingReader:
     tables = load_charset_tables(PROFILE_DIR, overrides=None)
-    decoder = load_profile_decoder(PROFILE_DIR, "decoder.py")
+    profile_decoder = decoder or load_profile_decoder(PROFILE_DIR, "decoder.py")
     return PollingReader(
         memory=mem,
         window=window if window is not None else FakeWindowMetrics(),
-        decoder=decoder,
+        decoder=profile_decoder,
         tables=tables,
         layout=_layout(),
         clock=FakeClock(),
@@ -155,9 +156,7 @@ def test_signed_positions_are_preserved() -> None:
     assert (box.x, box.y) == (-40, -12)
 
 
-def test_count_is_clamped_to_the_engine_capacity() -> None:
-    # A count past the engine's 2000-glyph capacity is clamped, not trusted;
-    # the reader must only read/decode the clamped number of code slots.
+def test_count_above_the_engine_capacity_drops_the_snapshot_without_array_reads() -> None:
     codes = [_H] * 2000
     metrics = [(20, 32, 24, 30)] * 2000
     positions = [(0, 0)] * 2000
@@ -167,14 +166,36 @@ def test_count_is_clamped_to_the_engine_capacity() -> None:
         metrics=metrics,
         positions=positions,
     )
-    event = _reader(mem).snapshot()
-    # Never more than MAX_CODES glyphs regardless of the reported count.
-    assert len(event.glyphs) <= 2000
-    # The codes read never exceeded the clamped capacity.
-    max_codes_read = max(
-        (size for rva, size in mem.read_calls if rva == CODES_RVA), default=0
+    reader = _reader(mem)
+
+    assert reader.snapshot() is None
+    assert not any(rva == CODES_RVA for rva, _size in mem.read_calls)
+    assert [item.code for item in reader.diagnostics] == ["bounds.failed"]
+    assert "5000" not in reader.diagnostics[0].message
+
+    mem.set_u32(COUNT_RVA, 2)
+    mem.set_u16_array(CODES_RVA, [_H, LINE_END])
+    mem.set_metrics(METRICS_RVA, [(20, 32, 24, 30), (0, 0, 0, 0)])
+    mem.set_positions(POSITIONS_RVA, [(0, 0), (0, 0)])
+    recovered = reader.snapshot()
+    assert recovered is not None
+    assert recovered.sentence == "H"
+
+
+def test_count_at_the_engine_capacity_is_accepted() -> None:
+    count = 2000
+    mem = _memory_with(
+        count=count,
+        codes=[_H] * count,
+        metrics=[(20, 32, 1, 1)] * count,
+        positions=[(0, 0)] * count,
     )
-    assert max_codes_read <= 2000 * 2  # uint16 stride
+
+    event = _reader(mem).snapshot()
+
+    assert event is not None
+    assert len(event.sentence) == count
+    assert len(event.glyphs) == count
 
 
 def test_zero_count_yields_no_glyphs_and_empty_sentence() -> None:
@@ -350,17 +371,176 @@ def test_geometry_failure_never_suppresses_the_decoded_text() -> None:
     assert any(d.level in ("warn", "error") for d in event.diagnostics)
 
 
-def test_a_glyph_dimension_past_the_limit_is_clamped() -> None:
-    # A hostile/garbage metric record must not produce an out-of-contract
-    # glyph box; oversized dimensions are clamped to MAX_GLYPH_DIMENSION.
+@pytest.mark.parametrize(
+    ("metrics", "positions"),
+    [
+        ([(20, 32, 999999, 30), (0, 0, 0, 0)], [(0, 0), (0, 0)]),
+        ([(20, 32, 24, 30), (0, 0, 0, 0)], [(32769, 0), (0, 0)]),
+        ([(20, 32, 1, 1), (0, 0, 0, 0)], [(32768, 0), (0, 0)]),
+    ],
+    ids=["oversized-dimension", "oversized-coordinate", "derived-corner"],
+)
+def test_invalid_glyph_measurements_are_rejected_not_clamped(
+    metrics: list[tuple[int, int, int, int]],
+    positions: list[tuple[int, int]],
+) -> None:
     mem = _memory_with(
         count=2,
         codes=[_H, LINE_END],
-        metrics=[(20, 32, 999999, 30), (0, 0, 0, 0)],
+        metrics=metrics,
+        positions=positions,
+    )
+    event = _reader(mem).snapshot()
+
+    assert event is not None
+    assert event.sentence == "H"
+    assert event.glyphs == ()
+    assert event.coordinate_space is None
+    assert any(d.code == "geometry-unavailable" for d in event.diagnostics)
+
+
+def test_seeded_malformed_glyph_sweep_always_degrades_to_text_only() -> None:
+    rng = random.Random(0xBEE)
+    invalid_records: list[
+        tuple[tuple[int, int, int, int], tuple[int, int]]
+    ] = []
+    for _ in range(32):
+        field = rng.choice(("width", "height", "x", "y"))
+        width = 24
+        height = 30
+        x = rng.randint(-100, 100)
+        y = rng.randint(-100, 100)
+        if field == "width":
+            width = rng.choice((0, 4097, 2**31 - 1))
+        elif field == "height":
+            height = rng.choice((0, 4097, 2**31 - 1))
+        elif field == "x":
+            x = rng.choice((-32769, 32769, 2**31 - 1))
+        else:
+            y = rng.choice((-32769, 32769, 2**31 - 1))
+        invalid_records.append(((20, 32, width, height), (x, y)))
+
+    for metric, position in invalid_records:
+        mem = _memory_with(
+            count=2,
+            codes=[_H, LINE_END],
+            metrics=[metric, (0, 0, 0, 0)],
+            positions=[position, (0, 0)],
+        )
+        event = _reader(mem).snapshot()
+        assert event is not None
+        assert event.sentence == "H"
+        assert event.glyphs == ()
+        assert event.coordinate_space is None
+        assert [item.code for item in event.diagnostics] == [
+            "geometry-unavailable"
+        ]
+
+
+def test_profile_decoder_failure_drops_only_that_snapshot_and_reader_continues() -> None:
+    calls = 0
+
+    def flaky(payload, tables, ctx):
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            raise RuntimeError("private target detail 0xdeadbeef")
+        return Decoded("H")
+
+    mem = _memory_with(
+        count=2,
+        codes=[_H, LINE_END],
+        metrics=[(20, 32, 24, 30), (0, 0, 0, 0)],
         positions=[(0, 0), (0, 0)],
     )
-    box = {g.engine_index: g for g in _reader(mem).snapshot().glyphs}[0]
-    assert 0 < box.width <= 4096
+    reader = _reader(mem, decoder=ProfileDecoder("flaky.py", flaky))
+
+    assert reader.snapshot() is None
+    assert reader.snapshot() is None
+    event = reader.snapshot()
+
+    assert event is not None
+    assert event.sentence == "H"
+    assert len(reader.diagnostics) == 1
+    diagnostic = reader.diagnostics[0]
+    assert diagnostic.code == "decode.failed"
+    assert "private" not in diagnostic.message
+    assert "0xdeadbeef" not in diagnostic.message
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        Decoded(text=object()),  # type: ignore[arg-type]
+        Decoded("H", glyph_text=(object(),)),  # type: ignore[arg-type]
+        Decoded("H", warnings=(object(),)),  # type: ignore[arg-type]
+    ],
+    ids=["text", "glyph", "warning"],
+)
+def test_reader_contains_deeply_malformed_profile_output_without_attribute_errors(
+    bad: Decoded,
+) -> None:
+    calls = iter((bad, Decoded("H")))
+    decoder = ProfileDecoder(
+        "malformed.py", lambda payload, tables, ctx: next(calls)
+    )
+    mem = _memory_with(
+        count=2,
+        codes=[_H, LINE_END],
+        metrics=[(20, 32, 24, 30), (0, 0, 0, 0)],
+        positions=[(0, 0), (0, 0)],
+    )
+    reader = _reader(mem, decoder=decoder)
+
+    assert reader.snapshot() is None
+    recovered = reader.snapshot()
+
+    assert recovered is not None
+    assert recovered.sentence == "H"
+    assert [item.code for item in reader.diagnostics] == ["decode.failed"]
+
+
+class _CloseableMemory(FakeArrayMemory):
+    def __init__(self) -> None:
+        super().__init__()
+        self.close_calls = 0
+
+    def close(self) -> None:
+        self.close_calls += 1
+
+
+def _closeable_memory() -> _CloseableMemory:
+    memory = _CloseableMemory()
+    memory.set_u32(COUNT_RVA, 2)
+    memory.set_u16_array(CODES_RVA, [_H, LINE_END])
+    memory.set_metrics(METRICS_RVA, [(20, 32, 24, 30), (0, 0, 0, 0)])
+    memory.set_positions(POSITIONS_RVA, [(0, 0), (0, 0)])
+    memory.set_f32(SCALE_X_RVA, 1.0)
+    memory.set_f32(SCALE_Y_RVA, 1.0)
+    return memory
+
+
+def test_polling_reader_external_memory_ownership_is_explicit_and_reopenable() -> None:
+    memory = _closeable_memory()
+    reader = _reader(memory, owns_memory=False)
+
+    reader.close()
+    reader.close()
+    assert memory.close_calls == 0
+    reader.open()
+    assert reader.snapshot() is not None
+
+
+def test_polling_reader_closes_owned_memory_exactly_once_without_destructor_reliance() -> None:
+    memory = _closeable_memory()
+    reader = _reader(memory, owns_memory=True)
+
+    reader.close()
+    reader.close()
+
+    assert memory.close_calls == 1
+    with pytest.raises(RuntimeError, match="closed|reopen|resource"):
+        reader.open()
 
 
 def test_the_reader_can_shut_down_and_restart_cleanly() -> None:
