@@ -306,8 +306,11 @@ class TestRetentionSweep:
 
 
 class TestSessionDirRetention:
+    @pytest.mark.skipif(
+        os.name == "nt",
+        reason="secure descriptor-relative recursive deletion is unavailable on Windows",
+    )
     def test_deletes_session_dirs_older_than_retain_days(self, tmp_path: Path):
-        import os
         import time
 
         sessions = tmp_path / "sessions"

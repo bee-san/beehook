@@ -1136,11 +1136,13 @@ class EgressServer:
             except socket.timeout:
                 continue
             except WebSocketProtocolError as exc:
-                self._send_websocket_close(
+                sent = self._send_websocket_close(
                     client,
                     exc.close_code,
                     lock_timeout=_CLOSE_FRAME_LOCK_TIMEOUT_SECONDS,
                 )
+                if sent:
+                    self._drain_after_websocket_close(client)
                 break
             except (ConnectionError, OSError):
                 break
@@ -1282,6 +1284,28 @@ class EgressServer:
             struct.pack(">H", code),
             lock_timeout=lock_timeout,
         )
+
+    @staticmethod
+    def _drain_after_websocket_close(client: _Client) -> None:
+        """Half-close and briefly drain peer bytes so Windows does not send RST."""
+        try:
+            client.sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            return
+        try:
+            deadline = time.monotonic() + 0.05
+            remaining = 64 * 1024
+            while remaining > 0:
+                timeout = deadline - time.monotonic()
+                if timeout <= 0:
+                    break
+                client.sock.settimeout(timeout)
+                chunk = client.sock.recv(min(4096, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except (OSError, socket.timeout):
+            pass
 
     def _drop_client(
         self,

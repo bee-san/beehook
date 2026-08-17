@@ -9,8 +9,10 @@ import struct
 import threading
 import time
 from collections.abc import Iterable
+from typing import Any, cast
 
 import pytest
+import beehook.egress as egress_module
 
 from beehook.egress import (
     CoordinateTier,
@@ -218,7 +220,6 @@ def test_start_failure_after_accept_thread_started_rolls_back_and_restarts(
     ("host", "family"),
     [
         ("127.0.0.1", socket.AF_INET),
-        ("127.0.0.2", socket.AF_INET),
         ("::1", socket.AF_INET6),
         ("0:0:0:0:0:0:0:1", socket.AF_INET6),
     ],
@@ -243,6 +244,41 @@ def test_literal_loopback_range_binds_with_matching_address_family(
         ) == 200
     finally:
         server.close()
+
+
+def test_unassigned_literal_loopback_is_accepted_without_requiring_an_interface() -> None:
+    config = EgressConfig(host="127.0.0.2")
+
+    assert config.host == "127.0.0.2"
+
+
+def test_protocol_close_drain_has_an_absolute_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class DrippingSocket:
+        def __init__(self) -> None:
+            self.timeouts: list[float] = []
+            self.recv_calls = 0
+
+        def shutdown(self, how: int) -> None:
+            assert how == socket.SHUT_WR
+
+        def settimeout(self, timeout: float) -> None:
+            self.timeouts.append(timeout)
+
+        def recv(self, size: int) -> bytes:
+            self.recv_calls += 1
+            return b"x"
+
+    sock = DrippingSocket()
+    timestamps = iter((0.0, 0.01, 0.03, 0.06))
+    monkeypatch.setattr(egress_module.time, "monotonic", lambda: next(timestamps))
+
+    client = type("Client", (), {"sock": sock})()
+    EgressServer._drain_after_websocket_close(cast(Any, client))
+
+    assert sock.recv_calls == 2
+    assert sock.timeouts == pytest.approx([0.04, 0.02])
 
 
 @pytest.mark.parametrize(

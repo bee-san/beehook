@@ -406,7 +406,7 @@ def _read_resource(
     if (
         _stable_file_metadata(opened_before) != _stable_file_metadata(opened_after)
         or _file_object_identity(opened_after) != _file_object_identity(after)
-        or _stable_file_metadata(opened_after) != _stable_file_metadata(after)
+        or _stable_file_metadata(before) != _stable_file_metadata(after)
     ):
         raise ProfileError(f"{name} resource changed while it was read")
     return path, data
