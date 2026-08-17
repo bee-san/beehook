@@ -91,6 +91,51 @@ class TestOpusPath:
         assert clip.path.exists()
 
 
+class TestDiskFull:
+    """A full disk (ENOSPC) must degrade audio to ``none`` for the line, never
+    raise onto the commit path and never leave a partial clip behind (plan Part
+    7 failure table; acceptance: audio failure never suppresses/mutates text)."""
+
+    def test_wav_write_out_of_space_returns_none_and_leaves_no_file(self, tmp_path, monkeypatch):
+        encoder = ClipEncoder(session_dir=tmp_path, ffmpeg=None)
+
+        real_open = wave.open
+
+        def full_disk_open(*args, **kwargs):
+            raise OSError(28, "No space left on device")  # errno.ENOSPC
+
+        monkeypatch.setattr("beehook.audio.encode.wave.open", full_disk_open)
+
+        clip = encoder.encode(seq=9, pcm=_pcm(48), fmt=_fmt())
+        assert clip is None
+        # No partial .wav left behind for the retention sweep or the clip store.
+        assert list((tmp_path / "audio").glob("*.wav")) == []
+
+    def test_opus_raw_write_out_of_space_returns_none_and_cleans_up(self, tmp_path, monkeypatch):
+        # ffmpeg is "available" but the raw PCM spill fails with ENOSPC before
+        # the runner is ever reached; nothing must be left on disk.
+        def runner(argv):  # pragma: no cover - must not run when the spill fails
+            raise AssertionError("runner reached despite ENOSPC on the raw spill")
+
+        encoder = ClipEncoder(session_dir=tmp_path, ffmpeg="ffmpeg", runner=runner)
+
+        original_write_bytes = Path.write_bytes
+
+        def full_disk_write_bytes(self, data):
+            if self.suffix == ".s16le":
+                raise OSError(28, "No space left on device")
+            return original_write_bytes(self, data)
+
+        monkeypatch.setattr(Path, "write_bytes", full_disk_write_bytes)
+
+        clip = encoder.encode(seq=11, pcm=_pcm(48), fmt=_fmt())
+        assert clip is None
+        audio_dir = tmp_path / "audio"
+        assert list(audio_dir.glob("*.s16le")) == []
+        assert list(audio_dir.glob("*.opus")) == []
+        assert list(audio_dir.glob("*.wav")) == []
+
+
 class TestRetentionSweep:
     def _make_clips(self, audio_dir: Path, count: int, size: int = 16) -> None:
         audio_dir.mkdir(parents=True, exist_ok=True)

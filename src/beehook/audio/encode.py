@@ -82,15 +82,28 @@ class ClipEncoder:
     def audio_dir(self) -> Path:
         return self._audio_dir
 
-    def encode(self, *, seq: int, pcm: bytes, fmt: AudioFormat) -> EncodedClip:
+    def encode(self, *, seq: int, pcm: bytes, fmt: AudioFormat) -> EncodedClip | None:
+        """Encode a clip, or return ``None`` when the disk write fails.
+
+        A full disk (``ENOSPC``) or any other write ``OSError`` must degrade the
+        line's audio to ``status: "none"`` — it can never raise onto the commit
+        path or leave a partial file for the retention sweep to trip over.
+        """
         if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
             raise ValueError("seq must be a non-negative integer")
-        self._audio_dir.mkdir(parents=True, exist_ok=True)
-        if self._ffmpeg is not None:
-            clip = self._encode_opus(seq, pcm, fmt)
-            if clip is not None:
-                return clip
-        return self._encode_wav(seq, pcm, fmt)
+        try:
+            self._audio_dir.mkdir(parents=True, exist_ok=True)
+            if self._ffmpeg is not None:
+                clip = self._encode_opus(seq, pcm, fmt)
+                if clip is not None:
+                    return clip
+            return self._encode_wav(seq, pcm, fmt)
+        except OSError:
+            # Disk full / permission / I/O error: audio is never load-bearing,
+            # so drop it for this line and make sure no partial artifact remains.
+            for suffix in (".opus", ".wav", ".s16le"):
+                (self._audio_dir / f"{seq:06d}{suffix}").unlink(missing_ok=True)
+            return None
 
     def _encode_opus(self, seq: int, pcm: bytes, fmt: AudioFormat) -> EncodedClip | None:
         out = self._audio_dir / f"{seq:06d}.opus"
