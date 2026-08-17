@@ -12,8 +12,20 @@ clip.
 
 **Status:** the installable Python 3.11+ host-side core now includes strict profile loading and
 selection, bounded decoding and line assembly, sanitized diagnostics, deterministic synthetic
-targets, and `doctor`/`synthetic` CLI workflows. Windows acquisition (`attach`, `hook`, and
-`profiles`) remains explicitly unimplemented.
+targets, `doctor`/`synthetic` CLI workflows, AGTH/Textractor H-code parsing, and the
+descriptor-driven Frida agent (`src/beehook/agent/agent.js`) with its host-side config compiler.
+
+The agent's resolution, unique-signature gate, bounds-checked reads, length modes, stream
+identity, and install/remove/detach lifecycle are proven by a Node `--test` suite driving the
+agent against a *synthetic* Frida address space on Linux (`tests/agent/`), surfaced through
+`pytest` via `tests/test_agent_js.py`. **This is not Windows execution.** The agent has **not**
+been run under real Frida/QuickJS against a real Windows x86 or x64 target on this runner — no
+Windows host, Frida runtime, or game was available, so no `attach`/`spawn` against a live process
+has been performed or verified. The synthetic harness models the Frida surface the agent touches
+faithfully enough to catch a bounds or uniqueness bug, but a green suite here proves the agent's
+*logic*, not that injection succeeds on Windows. The `attach`/`spawn` process lifecycle wiring on
+the Windows platform boundary (`profiles`, live `attach`, `hook`) remains unexecuted and is the
+next verification step whenever a Windows + Frida runner is available.
 
 ## Layout
 
