@@ -1,0 +1,32 @@
+# PLACEHOLDER charset — see NOTICE.md. This is NOT the full sc3tools table.
+# Format: XXXX=text (hex engine glyph index = character(s)).
+# The real table has 2895 entries (ASCII, full-width forms, kana, kanji, PUA);
+# only uppercase ASCII letters are shipped here so the
+# profile loads and the decoder walk is exercisable. Drop in the full table
+# before live use.
+0041=A
+0042=B
+0043=C
+0044=D
+0045=E
+0046=F
+0047=G
+0048=H
+0049=I
+004A=J
+004B=K
+004C=L
+004D=M
+004E=N
+004F=O
+0050=P
+0051=Q
+0052=R
+0053=S
+0054=T
+0055=U
+0056=V
+0057=W
+0058=X
+0059=Y
+005A=Z

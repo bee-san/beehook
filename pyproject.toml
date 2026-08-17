@@ -1,0 +1,48 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "beehook"
+version = "0.1.0"
+description = "OCRless Windows visual-novel text hooker host-side core; live acquisition not implemented"
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "bee-san" }]
+# NOTE: beehook has no LICENSE at this revision (see docs/coordinate-contract.md,
+# decision gates). License intentionally unset until the repository resolves it.
+dependencies = []
+
+[project.optional-dependencies]
+# frida-python is reserved for the future Windows acquisition coordinator
+# (Cards 2 and 5). The current working CLI imports it nowhere, so it stays
+# optional and the Linux/macOS/Windows test matrix installs without it.
+frida = ["frida>=16"]
+dev = ["build>=1", "pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+beehook = "beehook.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/beehook"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"profiles" = "beehook/profiles"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+# The tree deliberately runs long, aligned lines (fixture TOML, ctypes tables),
+# so line length is not enforced. Linting is scoped to real correctness rules
+# rather than a wholesale style reformat of a working codebase.
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+# F = Pyflakes: undefined names, unused imports/variables, f-string mistakes.
+# These are genuine defects; the source and tests pass this set clean. E/W
+# (pycodestyle) and formatting are intentionally left out — the project has
+# never adopted a formatter and forcing one would rewrite unrelated files.
+select = ["F"]

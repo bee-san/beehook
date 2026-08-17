@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720">
+<rect x="0" y="0" width="1280" height="720" fill="#101014" />
+<!-- integrationId=mages-steins-gate-steam mode=source_content bypass_ocr=true -->
+<rect x="100" y="200" width="80" height="30" fill="none" stroke="#4fc3f7" stroke-width="2" />
+<text x="100" y="196" fill="#4fc3f7" font-size="16">Ａキタ。</text>
+<rect x="100" y="200" width="20" height="30" fill="none" stroke="#ffb74d" stroke-width="1" stroke-dasharray="3 2" />
+<rect x="120" y="200" width="40" height="30" fill="none" stroke="#ffb74d" stroke-width="1" stroke-dasharray="3 2" />
+<rect x="160" y="200" width="20" height="30" fill="none" stroke="#ffb74d" stroke-width="1" stroke-dasharray="3 2" />
+</svg>

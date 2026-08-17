@@ -101,7 +101,7 @@ These are settled; the parts below elaborate them rather than revisiting them.
 | D11 | Suppress only **consecutive** duplicates in a bounded window; never a global seen-set | Repeated identical dialogue is legitimate — GSM's documented bug |
 | D12 | **Text-only fallback is mandatory**: geometry, coordinate, and audio failures emit a diagnostic and never suppress the line | Named in the GSM doc as "the single biggest gap" in that implementation |
 | D13 | Coordinates are a **first-class output** with three availability tiers, always in the engine's **logical** space with the scale derived live per event, and always additive to a line that ships regardless | The GSM doc calls the logical canvas "the biggest trap" — it is invisible at native resolution. Emitted in a `gsm_overlay_coords_v1`-compatible shape so GSM's overlay bypasses OCR with zero changes. |
-| D14 | Agent-compatible envelope + one additive `beehook` object | Zero-change interop beats any better protocol |
+| D14 | Agent-compatible four-field prefix + top-level `dict_from_ocr` compatibility metadata + one additive `beehook` object | GSM's generic WebSocket listener already consumes top-level `dict_from_ocr`; native details remain namespaced |
 | D15 | Audio via per-process WASAPI loopback ring buffer + native helper | Generic across games, no OBS, no per-game work |
 | D16 | Untrusted by default in both directions: validate ranges before reading, re-validate every field after receiving | The data came out of another process's memory |
 | D17 | Persist resolved signature offsets as RVAs, keyed by (profile, exe hash, module size) | Agent's `sessionStorage` lesson, done properly |
@@ -166,7 +166,7 @@ Rules that hold regardless of what code gets written. A change that breaks one o
 8. **Suppress only consecutive duplicates, inside a bounded window.** No global seen-set — repeated identical dialogue is legitimate. The fingerprint is the decoded text of the stream and never its coordinates: two renders of the same line can carry different geometry, and geometry must not manufacture a second event. (D11)
 9. **Store RVAs, never absolute addresses.** Stream identities, log lines, and serialized H-codes all render as `module+0xRVA`. Nothing survives a restart otherwise, and nothing that leaks a live address is portable. The same rule binds any future resolve cache — v1 has none, and re-running one bounded scan per hours-long session is cheaper than a cache that can be wrong (Part 11). (D9, D17)
 10. **Stream identity is (hook id, call site)**, call site being the return address as `module+0xRVA` — never a bare return address, never masked low bits, and never a `split`/ctx2 value: `hcode.py` parses `:split[*deref]` because published codes carry it, then discards it with a log line and keeps the raw code so round-tripping stays a fixed point. Retrofitting stream identity later means changing the wire format and the UI at once.
-11. **The base egress envelope never changes shape.** `{process_path, id, sentence, type}` stays byte-compatible with Agent; every beehook extra goes in one additive `beehook` object that old consumers ignore. (D14)
+11. **The base egress prefix never changes meaning.** `{process_path, id, sentence, type}` stays Agent-compatible. The only additional top-level compatibility key is `dict_from_ocr`, carrying `gsm_overlay_coords_v1` because GSM's existing generic WebSocket listener reads it there. Every non-compatibility beehook field stays in the additive `beehook` object. Consumers must ignore unknown keys. (D14)
 12. **Profiles are data, and the agent is the only code in the target.** `agent/agent.js` is descriptor-driven — every address, offset, length mode and geometry entry arrives from the profile, and it carries no per-game branch — so no profile author writes JavaScript and nothing a profile supplies can write to target memory or call an arbitrary native function. A profile's single escape hatch is an optional `decoder.py`: Python in beehook's own process, called on bytes that have already arrived, which cannot bypass the D12 text-only fallback or the D16 re-validation because both sit outside it, and whose worst failure is a dropped line and a diagnostic rather than a dead game. Imperative work belongs where the bytes already are, not where the game is. (D4, D5)
 
 ### What each source document contributes, and what beehook refuses
@@ -228,7 +228,8 @@ Textractor is GPL-3.0 and Agent's script corpus is GPL; Agent's GUI ships as an 
 | H-code codec | `src/beehook/hcode.py` | `/H…` ⇄ hookspec, both directions; recognises `/R…` and refuses it. |
 | Decoder | `src/beehook/decode.py` | Raw bytes → `str`: stdlib codecs, charset tables, and dispatch to a profile's optional `decoder.py`. |
 | Assembler | `src/beehook/assemble.py` | Per-stream mode state machine, consecutive dedup, commit. |
-| Geometry adapter | `src/beehook/geometry.py` | Agent measurement → logical-space coordinates → the `gsm_overlay_coords_v1` shape a consumer's overlay can use instead of OCR. Part 6 owns the transform chain and both output shapes. |
+| Geometry core | `src/beehook/geometry.py` | Agent/reader measurement → validated engine-logical native model: union bounds, line grouping, engine-indexed glyph text. |
+| GSM adapter | `src/beehook/gsm_compat.py` | The only module owning exact `gsm_text_geometry_v1` / `gsm_overlay_coords_v1` casing, clockwise rectangles, trust markers, and golden serialization. |
 | Egress | `src/beehook/egress.py` | WebSocket broadcast, opt-in clipboard write, and the two HTTP routes on `127.0.0.1`. |
 | Audio ring | `src/beehook/audio/ring.py` | Fixed preallocated PCM ring + write cursor. |
 | Audio capture | `src/beehook/audio/capture.py` | Spawn the helper, read stdout, feed the ring. |
@@ -265,7 +266,7 @@ beehook attach --pid 4180                             (or --exe, or --spawn)
   -> mode state machine; consecutive-dedup inside the window   [assemble.py]
   -> transform `geom` to logical space, group glyphs into lines [geometry.py]
   -> COMMIT: emit EXACTLY ONE frame -- {process_path, id, sentence,
-     type:"copyText"} + beehook{seq, hook, site, ts, audio, geometry},
+     type:"copyText", dict_from_ocr?} + beehook{seq, hook, site, ts, audio, geometry},
      plus a clipboard write when --clipboard is set              [egress.py]
      beehook.audio = {url, status: "ready"|"pending"|"none", …}; the window
      [t_start - head_pad_ms, t_commit + tail_pad_ms] is cut from the ring,
@@ -1480,41 +1481,67 @@ Design rule: **cache step 1, never step 3 or 4.** A window move or resize then r
 
 The dependency this creates is on resolving *the right* window. GSM's `findMainWindow` takes the first visible top-level window owned by the process, so a splash screen, launcher, or auxiliary window yields the wrong client rect (and, on the advance path, receives the synthetic click). beehook resolves the window per profile: prefer the window that owns the rendering surface / foreground window for the process, require a minimum client area, allow a profile-declared class or title filter, and re-resolve on each event rather than caching an HWND — a cached HWND survives the splash window's destruction as a stale handle.
 
-### Output shapes
+### Output shapes and wire placement
 
-**1. beehook-native**, inside the additive `beehook` object on the Agent envelope:
+The exact pinned contract, fixtures, provenance boundary, and downstream file plan live in
+`docs/coordinate-contract.md`. The short rule is: **emit both forms in one frame**.
+
+**1. Native `gsm_text_geometry_v1`**, preserved at `beehook.geometry`:
 
 ```json
 "beehook": {
   "geometry": {
-    "schema": "beehook_text_geometry_v1",
-    "coordinate_space": { "kind": "engine-logical", "width": 1280, "height": 720 },
-    "bounds": { "x": 161, "y": 522, "w": 840, "h": 32 },
-    "lines": [ { "bounds": {"x":161,"y":522,"w":840,"h":32},
-                 "glyph_start": 0, "glyph_end": 27, "text": "…" } ],
-    "glyphs": [ { "engine_index": 0, "text": "と", "x": 161, "y": 522, "w": 32, "h": 32 } ],
-    "producer": { "kind": "engine-hook", "version": 1, "integration_id": "<profile id>" },
-    "exact": true
+    "schema": "gsm_text_geometry_v1",
+    "coordinateSpace": { "kind": "engine-logical", "width": 1280, "height": 720 },
+    "bounds": { "x": 161, "y": 522, "width": 840, "height": 32 },
+    "lines": [ { "bounds": {"x":161,"y":522,"width":840,"height":32},
+                 "glyphStart": 0, "glyphEnd": 27 } ],
+    "glyphs": [ { "engineIndex": 0, "text": "と", "x": 161, "y": 522,
+                  "width": 32, "height": 32 } ],
+    "producer": { "kind": "engine-hook", "version": 1,
+                  "integrationId": "<profile id>" }
   }
 }
 ```
 
-`lines[].text` is the concatenation of that line's glyph texts; the envelope's `sentence` remains the authoritative decoded text. They differ, deliberately.
+These spellings match GSM's current public native geometry vocabulary. `lines[]` has no text;
+its half-open `glyphStart`/`glyphEnd` indexes `glyphs[]`, not `sentence`. There is no `exact`
+field in the current schema. The envelope's `sentence` remains authoritative and can differ from
+the concatenated glyph texts because controls, speaker brackets, spaces, compounds, and ruby do
+not have a one-character/one-box mapping.
 
-**2. A `gsm_overlay_coords_v1`-compatible adapter**, so GameSentenceMiner's existing precomputed-overlay path consumes beehook and never loads an OCR engine:
+**2. A top-level `dict_from_ocr` containing `gsm_overlay_coords_v1`**, so GSM's existing generic
+WebSocket listener consumes the precomputed coordinates without modification:
 
 ```json
-{ "schema": "gsm_overlay_coords_v1",
-  "coordinate_space": { "mode": "source_content", "source_width": 1280, "source_height": 720 },
-  "lines": [ { "text": "…", "bounding_rect": {"x1":0,"y1":0,"x2":0,"y2":0,"x3":0,"y3":0,"x4":0,"y4":0},
-               "words": [ { "text": "と", "bounding_rect": {} } ] } ],
-  "producer": { "kind": "engine-hook", "version": 1, "integrationId": "<profile id>" },
-  "bypass_ocr": true }
+"dict_from_ocr": {
+  "schema": "gsm_overlay_coords_v1",
+  "coordinate_space": { "source_width": 1280, "source_height": 720,
+                        "mode": "source_content" },
+  "lines": [ { "text": "…",
+               "bounding_rect": {"x1":161,"y1":522,"x2":1001,"y2":522,
+                                  "x3":1001,"y3":554,"x4":161,"y4":554},
+               "words": [ { "text": "と", "bounding_rect": {
+                 "x1":161,"y1":522,"x2":193,"y2":522,
+                 "x3":193,"y3":554,"x4":161,"y4":554} } ] } ],
+  "producer": { "kind": "engine-hook", "version": 1,
+                "integrationId": "<profile id>" },
+  "bypass_ocr": true
+}
 ```
 
-Rectangles become four explicit corners, clockwise from top-left; one overlay "word" per glyph when per-glyph text exists. The trust markers are all checked together — `schema == "gsm_overlay_coords_v1"`, `bypass_ocr` true, `producer.kind == "engine-hook"`, `producer.version == 1`, and a non-empty `integrationId` — and **a missing one silently falls back to running OCR**, which looks like beehook working slowly rather than beehook being rejected. GSM's overlay line text omits the speaker brackets and spaces the authoritative text carries, so beehook emits both strings; reusing one for both corrupts either the overlay alignment or the mined sentence. (Field spellings to be re-checked against the consumer's current source before shipping the adapter.)
+Rectangles are four explicit corners clockwise from top-left. GSM's generic listener reads
+`dict_from_ocr` at the frame's top level; nesting it only under `beehook` would require a GSM
+change and silently fall back to OCR today. The forced bypass checks `schema`, `bypass_ocr`,
+`producer.kind`, `producer.version`, and a non-empty `producer.integrationId` together. Positive
+`source_width`/`source_height`, non-empty lines/words, and valid rectangles are additionally
+required for useful projection. Golden fixtures are
+`docs/fixtures/gsm-text-geometry-v1.json` and
+`docs/fixtures/gsm-overlay-coords-v1.json`.
 
-**The `exact` flag and the no-fabrication rule.** Per-glyph boxes present → `exact = true`, every word carries its own real box. Only a line box known (a Tier 1 `DrawTextW` rect, say) → proportional slicing across the line is permitted **only** with `exact = false`, so a consumer can decide whether to trust word positions or use the line box alone. Never emit an estimated box as an exact one: a downstream cropper that trusts `exact` will cut the wrong pixels and blame the game.
+If exact per-glyph text/boxes are unavailable, emit one exact line-level word or omit geometry.
+Do not proportionally fabricate glyph boxes: neither frozen v1 schema has an `exact` discriminator
+with which to label an estimate.
 
 ### Dedup, sequencing, and repeated lines
 
@@ -1726,8 +1753,8 @@ A later voice-hook tier — profile-declared, alongside the text hooks, using th
 ### The WebSocket envelope
 
 One frame per committed line, forever — JSON text frame, broadcast to every connected client.
-The outer four keys are Agent's `libWebSocket.js` broadcast object verbatim; everything beehook
-adds lives under one key.
+The outer four keys preserve Agent's `libWebSocket.js` meanings. GSM compatibility adds the one
+top-level `dict_from_ocr` key; every non-compatibility beehook field lives under `beehook`.
 
 ```jsonc
 {
@@ -1737,7 +1764,10 @@ adds lives under one key.
   "sentence": "「……ここは、どこだ？」",                     // authoritative decoded text
   "type": "copyText",                                    // the only value beehook ever emits
 
-  // --- additive: one object, ignorable in its entirety ---
+  // --- compatibility metadata consumed directly by GSM's generic WS listener ---
+  "dict_from_ocr": { /* optional gsm_overlay_coords_v1; Part 6 */ },
+
+  // --- beehook-native additive object, ignorable in its entirety ---
   "beehook": {
     "v": 1,
     "seq": 1487,                              // monotonic per session, 1-based
@@ -1767,9 +1797,11 @@ adds lives under one key.
 | `beehook.diagnostics` | string[] | Non-fatal degradations for *this* line. Empty array is the normal case. Presence never implies the text is bad (D12). |
 
 **Compatibility rule.** A consumer that knows only the four base keys must work unchanged
-against beehook with zero configuration. beehook may never repurpose a base key, change its
-type, add a sibling top-level key, or stuff structured data into `sentence`. Every beehook
-concept goes inside `beehook`. If a feature cannot be expressed additively, it does not ship.
+against beehook with zero configuration and ignore extras. beehook may never repurpose a base key,
+change its type, or stuff structured data into `sentence`. Top-level `dict_from_ocr` is the one
+reserved compatibility extension because GSM's current generic WebSocket listener reads the
+precomputed overlay payload there; nesting it only under `beehook` does not work without changing
+GSM. Every non-compatibility beehook concept goes inside `beehook`.
 
 ### Versioning and evolution
 
@@ -1791,10 +1823,12 @@ message of its own, so a consumer that ignores `beehook.geometry` sees an ordina
 
 | Field | Type | Notes |
 |---|---|---|
-| `coordinate_space` | object | The engine-logical space these coordinates live in, derived per event from the live client rect and the live render scale. Never read from a profile. |
-| `bounds` | object | `{x,y,w,h}`, the union of all glyph rects. |
-| `lines[]` | array | One entry per rendered line, grouped by vertical centre: the line's own `bounds`, its `text`, and a half-open `glyph_start`/`glyph_end` range into `glyphs[]`. |
-| `glyphs[]` | array | Per glyph: engine glyph index, `text`, `x`, `y`, `w`, `h`. |
+| `schema` | `"gsm_text_geometry_v1"` | The pinned native compatibility vocabulary; independently produced. |
+| `coordinateSpace` | object | `{kind:"engine-logical",width,height}`, derived per event from live client size and render scale. Never read as fixed dimensions from a profile. |
+| `bounds` | object | `{x,y,width,height}`, the union of all glyph rects. |
+| `lines[]` | array | One entry per rendered line: `bounds` and a half-open `glyphStart`/`glyphEnd` range into `glyphs[]`. It has no `text` field. |
+| `glyphs[]` | array | Per glyph: `engineIndex`, optional exact `text`, `x`, `y`, `width`, `height`. |
+| `producer` | object | `{kind:"engine-hook",version:1,integrationId}`. Exact casing is part of the contract. |
 
 `lines[]` is not speculative structure: the `gsm_overlay_coords_v1` adapter that lets
 GameSentenceMiner's overlay bypass OCR requires lines each containing words, so line grouping has
@@ -1809,12 +1843,12 @@ no re-hook, and no re-decode. There is no revision concept in v1.
 Two traps the envelope shape does not protect a consumer from (detail in Part 6):
 
 - **Not every character in `sentence` gets a rectangle.** Speaker brackets (`【`, `】`), inserted
-  spaces, and any glyph with `w <= 0 || h <= 0` are in the authoritative text and absent from
+  spaces, and any glyph with `width <= 0 || height <= 0` are in the authoritative text and absent from
   `glyphs`. Never invent a rectangle to make the counts line up. Corollary: the concatenation of
   `glyphs[].text` is a *different string* from `sentence`, deliberately.
 - **The glyph index is the engine's, not a string offset.** Compound glyphs (one engine code
   expanding to several characters) and ruby break the mapping. A consumer must not slice
-  `sentence` by a glyph index or by `glyph_start`/`glyph_end`; those index `glyphs[]` only.
+  `sentence` by a glyph index or by `glyphStart`/`glyphEnd`; those index `glyphs[]` only.
 
 ### The audio object
 
@@ -2113,9 +2147,11 @@ game".
 
 ### M5 — Egress: WebSocket, HTTP, clipboard
 
-- **Build.** `egress.py`: WebSocket server broadcasting Agent's exact envelope
-  `{process_path, id, sentence, type}` with `type = "copyText"`, plus one additive `beehook` object
-  carrying sequence, hook id, call site, timestamps, and later audio and geometry (D14). Exactly one
+- **Build.** `egress.py`: WebSocket server broadcasting Agent's compatible prefix
+  `{process_path, id, sentence, type}` with `type = "copyText"`, top-level `dict_from_ocr` when
+  geometry is available (the location GSM's generic WebSocket listener already consumes), plus one
+  additive `beehook` object carrying sequence, hook id, call site, timestamps, and later audio and
+  native geometry (D14). Exactly one
   frame per committed line, forever: no amend frame, no second `type` value. HTTP surface is exactly
   two routes; `GET /status` lands here and `GET /clip/{seq}` lands with audio at M10. There is no
   `/lines` and no replay ring — the host scrollback is the only line history — and `/healthz` is
@@ -2374,10 +2410,14 @@ sitting in plain memory eight bytes apart.
   block and the `gsm_overlay_coords_v1` adapter. Geometry is never its own frame and carries no
   sequence, key, or timestamp of its own, on either acquisition path; the hook path's
   completion-gated snapshot of these same arrays lands at M11.
-- **Files.** `reader.py`, `geometry.py`, `hookspec.py`, `profile.py`, `egress.py`, `tests/`.
+- **Files.** `reader.py`, `geometry.py`, `gsm_compat.py`, `hookspec.py`, `profile.py`,
+  `egress.py`, `src/beehook/schema/{gsm_text_geometry_v1,gsm_overlay_coords_v1}.json`,
+  `tests/{test_geometry,test_gsm_compat}.py`, and the two `tests/fixtures/` goldens copied from
+  `docs/fixtures/`.
 - **Demo.** On Linux, the transform and adapter unit tests: logical rects derived at scale 1.0, 1.5
   and 0.75; the tolerance formula against the synthetic target's static glyph arrays including a
-  genuinely two-line box that must not merge; all five `gsm_overlay_coords_v1` trust markers exact;
+  genuinely two-line box that must not merge; both golden fixtures exact; all five forced-bypass
+  trust markers exact; positive source dimensions;
   and a fixture where the fake reader returns codes from one pass and positions from another, which
   must fail the commit with a diagnostic rather than fail an assertion. Then, on Windows, the demo
   that counts: STEINS;GATE at 1280x720 and 1920x1080, driving
@@ -2406,9 +2446,11 @@ sitting in plain memory eight bytes apart.
   grouping is not speculative work to be deferred — the `gsm_overlay_coords_v1` adapter requires
   `lines[]`, so the tolerance formula is on the v1 critical path. Fifth bite: the consumer-side
   bypass is all-or-nothing and silent. If `schema`, `bypass_ocr`, `producer.kind`,
-  `producer.version` or a non-empty `coordinate_space.source_width/height` is wrong by one
-  character, the overlay quietly runs OCR instead, which presents as "geometry didn't help" rather
-  than as a bug. Sixth bite: the documented union heights for four consecutive events were 32, 164
+  `producer.version`, or a non-empty `producer.integrationId` is wrong by one character, the forced
+  bypass is lost; malformed or empty `coordinate_space.source_width/height`, lines, words, or
+  rectangles separately makes projection unusable. Either can present as "geometry didn't help"
+  rather than as a transport bug. Sixth bite: the documented union heights for four consecutive
+  events were 32, 164
   and 82 — a fixed-height textbox assumption fits the first one and is wrong on the rest, which is
   why per-glyph and per-line boxes both ship and neither is derived from the other.
 
@@ -2740,10 +2782,10 @@ No target process, no Frida, millisecond runtime. Fake clock for anything timed.
 | `assemble.py` modes | synthetic timed event lists on a fake clock through all three modes — `passthrough`, `debounce`, `accumulate` — with `separator`, `reverse` (bottom-up engines), `dedupe_consecutive`, `min_chars`, `max_chars`; a burst straddling `idle_ms` | medium cost, highest — this is where perceived quality lives and where refactors break things silently |
 | dedup | `X, X, Y, X` → `X, Y, X`; window bounded, not a global never-expiring seen-set (the GSM `code:x:y` bug); the fingerprint is over decoded text and stream identity only — coordinates are deliberately absent, because a resize with unchanged dialogue emits no event at all (Part 6) and so there is no re-layout to distinguish | cheap, high |
 | geometry sanitize | non-finite, negative, zero-area, count-over-cap rejected; logical rect derived from the LIVE scale at scale `1.0`, `1.5`, `0.75`; a payload claiming a fixed coordinate width/height rejected; glyphs grouped into lines by vertical centre within the declared tolerance, and a genuinely two-line box does not merge; line rect == union of its glyph rects | cheap, high |
-| `gsm_overlay_coords_v1` adapter | all five trust markers present and exact — `schema == "gsm_overlay_coords_v1"`, `bypass_ocr == true`, `producer.kind == "engine-hook"`, `producer.version == 1`, non-empty `producer.integrationId`; every line carries a non-empty `words` array; rects are four explicit corners clockwise from top-left | cheap, high — one missing marker makes the consumer silently run OCR instead of using exact boxes, which looks like "geometry didn't help" rather than a bug (Part 6) |
+| `gsm_text_geometry_v1` native + `gsm_overlay_coords_v1` adapter | exact equality to both `docs/fixtures/` goldens; camelCase native fields; all five forced-bypass trust markers; positive source dimensions; non-empty line/word text; rects are four explicit corners clockwise from top-left; each marker/dimension/word removed in turn is rejected or loses bypass | cheap, high — casing drift or one missing marker makes geometry disappear or OCR run, which looks like "geometry didn't help" rather than a contract bug (Part 6) |
 | `audio/` | ring buffer wraparound and overwrite; window cut honours `head_pad_ms` + `tail_pad_ms`; `min_clip_ms` / `max_clip_ms` clamps; silence trim and gate hysteresis on synthetic PCM (sine + leading/trailing silence); all-silence → `status: "none"`, line still commits | cheap, medium |
 | `http.py` surface | exactly two routes registered, `GET /status` and `GET /clip/{seq}`; `200` ready, `202` pending, `404` otherwise; bind address is `127.0.0.1` with no override path in the code | cheap, medium — the surface is small only if it stays small |
-| `egress.py` | golden envelope: top level is EXACTLY `{process_path, id, sentence, type}` plus one `beehook` object; a strict 4-key reader still parses it; extras never promoted to top level; `beehook.audio.status` present on every line; exactly one frame per committed line, never two | cheap, high — protects the zero-change-consumer promise (D14) |
+| `egress.py` | golden envelope: Agent-compatible `{process_path,id,sentence,type}`, top-level `dict_from_ocr` only when geometry is valid, and `beehook.geometry` preserving native geometry; GSM-listener fixture extracts `dict_from_ocr` unchanged; a four-field reader ignores both additions; exactly one frame per committed line | cheap, high — protects both the Agent text prefix and GSM's zero-change coordinate intake (D14) |
 
 No automated test can check the things that make a profile actually correct: that the pinned hash belongs to the build the author claims, that a declared `entry_delta` lands on a real function entry, that the displayed-pass predicate excludes every measurement and backlog pass, or that the extracted text matches what is on screen. Those stay human obligations recorded in the profile's own `EVIDENCE.md` (Part 3).
 

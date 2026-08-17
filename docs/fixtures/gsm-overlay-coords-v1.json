@@ -1,0 +1,70 @@
+{
+  "schema": "gsm_overlay_coords_v1",
+  "coordinate_space": {
+    "source_width": 1280,
+    "source_height": 720,
+    "mode": "source_content"
+  },
+  "lines": [
+    {
+      "text": "Ａキタ。",
+      "bounding_rect": {
+        "x1": 100,
+        "y1": 200,
+        "x2": 180,
+        "y2": 200,
+        "x3": 180,
+        "y3": 230,
+        "x4": 100,
+        "y4": 230
+      },
+      "words": [
+        {
+          "text": "Ａ",
+          "bounding_rect": {
+            "x1": 100,
+            "y1": 200,
+            "x2": 120,
+            "y2": 200,
+            "x3": 120,
+            "y3": 230,
+            "x4": 100,
+            "y4": 230
+          }
+        },
+        {
+          "text": "キタ",
+          "bounding_rect": {
+            "x1": 120,
+            "y1": 200,
+            "x2": 160,
+            "y2": 200,
+            "x3": 160,
+            "y3": 230,
+            "x4": 120,
+            "y4": 230
+          }
+        },
+        {
+          "text": "。",
+          "bounding_rect": {
+            "x1": 160,
+            "y1": 200,
+            "x2": 180,
+            "y2": 200,
+            "x3": 180,
+            "y3": 230,
+            "x4": 160,
+            "y4": 230
+          }
+        }
+      ]
+    }
+  ],
+  "producer": {
+    "kind": "engine-hook",
+    "version": 1,
+    "integrationId": "mages-steins-gate-steam"
+  },
+  "bypass_ocr": true
+}
