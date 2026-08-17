@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -41,6 +42,16 @@ _CMAKE = _HELPER_DIR / "CMakeLists.txt"
 
 # Frozen exit codes (mirror of args.h / capture.py) the portable tests rely on.
 _EXIT_UNSUPPORTED_OS = 4
+
+# The two "non-Windows configuration" tests below compile main.cpp's non-_WIN32
+# stub. That stub is a Linux/mac concept: on a Windows host the only C++ compiler
+# is a Win32 toolchain (the runner's `c++` is MinGW), whose own runtime headers
+# hard-error with "Only Win32 target is supported!" if _WIN32 is undefined, so
+# the non-Windows branch simply cannot be built there. The stub is proven on the
+# Linux/mac CI legs; the real WASAPI main.cpp is proven by the Windows MSVC
+# CMake/CTest job. Skip the stub-compile tests on Windows rather than ask a
+# Win32-only toolchain to do the impossible.
+_IS_WINDOWS = sys.platform.startswith("win")
 
 
 def _cxx() -> str | None:
@@ -89,24 +100,31 @@ def test_portable_args_suite_passes(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(_cxx() is None, reason="no C++ compiler available on this runner")
+@pytest.mark.skipif(
+    _IS_WINDOWS,
+    reason="non-Windows stub cannot be built by a Win32-only toolchain; proven on Linux/mac CI, "
+    "while the real WASAPI main.cpp is proven by the Windows MSVC CMake/CTest job",
+)
 def test_main_compiles_cross_platform(tmp_path: Path) -> None:
-    """``main.cpp`` must build in its non-Windows configuration on any runner.
+    """``main.cpp`` must build in its non-Windows configuration on Linux/mac.
 
     The WASAPI/COM capture is compiled only when ``_WIN32`` is defined; on every
-    other platform the translation unit must still compile down to a tiny stub
+    other platform the translation unit must still compile down to a tiny stub,
     so ``compile with repository CI tooling`` holds on the Linux/mac CI runners.
-    We compile the *non-Windows* branch explicitly (``-U_WIN32``) so this proves
-    the stub even on a Windows runner whose compiler (e.g. MinGW) defines
-    ``_WIN32`` but lacks the Windows SDK's ``audioclientactivationparams.h``.
     """
     cxx = _cxx()
     assert cxx is not None  # narrowed by skipif
     binary = tmp_path / "beehook-audio"
-    build = _compile(cxx, _MAIN, binary, extra=("-U_WIN32",))
+    build = _compile(cxx, _MAIN, binary)
     assert build.returncode == 0, f"main.cpp failed to compile cross-platform:\n{build.stderr}"
 
 
 @pytest.mark.skipif(_cxx() is None, reason="no C++ compiler available on this runner")
+@pytest.mark.skipif(
+    _IS_WINDOWS,
+    reason="non-Windows stub cannot be built by a Win32-only toolchain; proven on Linux/mac CI, "
+    "while the real WASAPI main.cpp is proven by the Windows MSVC CMake/CTest job",
+)
 def test_main_non_windows_reports_unsupported_os(tmp_path: Path) -> None:
     """The non-Windows build must exit 4 and emit a fatal NDJSON line.
 
@@ -117,7 +135,7 @@ def test_main_non_windows_reports_unsupported_os(tmp_path: Path) -> None:
     cxx = _cxx()
     assert cxx is not None  # narrowed by skipif
     binary = tmp_path / "beehook-audio"
-    build = _compile(cxx, _MAIN, binary, extra=("-U_WIN32",))
+    build = _compile(cxx, _MAIN, binary)
     assert build.returncode == 0, f"main.cpp failed to compile cross-platform:\n{build.stderr}"
 
     run = subprocess.run(
