@@ -35,12 +35,15 @@ import time
 from dataclasses import dataclass, field
 from enum import Enum
 from queue import Empty, Full, Queue
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 from urllib.parse import urlsplit
 
 from .geometry import NativeTextGeometry
 from .gsm_compat import native_geometry_payload, overlay_coords_payload
 from .model import DecodedLine, Diagnostic
+
+if TYPE_CHECKING:  # avoid importing the audio subsystem at module load
+    from .audio.clip import ClipStore
 
 FRAME_TYPE = "copyText"
 BEEHOOK_ENVELOPE_VERSION = 1
@@ -253,10 +256,12 @@ class EgressServer:
         *,
         status: StatusInfo,
         clipboard_writer: Callable[[str], None] | None = None,
+        clip_store: "ClipStore | None" = None,
     ) -> None:
         self.config = config or EgressConfig()
         self._status = status
         self._clipboard_writer = clipboard_writer
+        self._clip_store: "ClipStore | None" = clip_store
         self._listener: socket.socket | None = None
         self._clients: set[_Client] = set()
         self._pending_sockets: set[socket.socket] = set()
@@ -425,6 +430,10 @@ class EgressServer:
                 self._untrack_pending(conn)
                 self._send_http(conn, 200, self._status_body())
                 return
+            if path.startswith("/clip/") and headers.get("upgrade", "").lower() != "websocket":
+                self._untrack_pending(conn)
+                self._serve_clip(conn, path)
+                return
             if path != "/" or headers.get("upgrade", "").lower() != "websocket":
                 self._untrack_pending(conn)
                 self._send_http(conn, 404, {"error": "not found"})
@@ -476,6 +485,21 @@ class EgressServer:
     def _untrack_pending(self, conn: socket.socket) -> None:
         with self._lock:
             self._pending_sockets.discard(conn)
+
+    def _serve_clip(self, conn: socket.socket, path: str) -> None:
+        """Serve ``GET /clip/{seq}`` per the frozen 200/202/404 contract.
+
+        ``seq`` is parsed as a plain integer looked up in the in-memory store;
+        no filesystem path is ever joined from request input (plan Part 8). A
+        non-integer or absent store answers ``404`` without distinction.
+        """
+        raw_seq = path[len("/clip/") :]
+        store = self._clip_store
+        if store is None or not raw_seq.isdigit():
+            self._send_http_bytes(conn, 404, b"", None)
+            return
+        result = store.serve(int(raw_seq))
+        self._send_http_bytes(conn, result.status, result.body or b"", result.content_type)
 
     @staticmethod
     def _valid_upgrade(parts: list[str], headers: dict[str, str], key: str | None) -> bool:
@@ -672,6 +696,27 @@ class EgressServer:
             + payload
         )
         try:
+            conn.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        conn.close()
+
+    @staticmethod
+    def _send_http_bytes(
+        conn: socket.socket, status: int, body: bytes, content_type: str | None
+    ) -> None:
+        """Send a raw (possibly binary) HTTP body — the audio clip route.
+
+        202 and 404 carry an empty body; 200 carries the clip bytes with its
+        declared ``Content-Type``.
+        """
+        reason = {200: "OK", 202: "Accepted", 404: "Not Found"}.get(status, "Not Found")
+        headers = f"HTTP/1.1 {status} {reason}\r\n"
+        if content_type is not None:
+            headers += f"Content-Type: {content_type}\r\n"
+        headers += f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+        try:
+            conn.sendall(headers.encode("ascii") + body)
             conn.shutdown(socket.SHUT_WR)
         except OSError:
             pass

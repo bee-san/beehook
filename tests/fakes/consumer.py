@@ -176,3 +176,32 @@ def http_get(host: str, port: int, path: str, *, timeout: float = 5.0) -> dict[s
     status_code = int(status_line.split(" ", 2)[1])
     parsed = json.loads(body.decode("utf-8")) if body.strip() else {}
     return {"status": status_code, "body": parsed}
+
+
+def http_get_raw(host: str, port: int, path: str, *, timeout: float = 5.0) -> dict[str, Any]:
+    """Issue a plain HTTP/1.0 GET and return status + raw body bytes + content-type.
+
+    Used for ``GET /clip/{seq}`` where the body is audio, not JSON.
+    """
+    sock = socket.create_connection((host, port), timeout=timeout)
+    sock.settimeout(timeout)
+    try:
+        request = f"GET {path} HTTP/1.0\r\nHost: {host}:{port}\r\n\r\n"
+        sock.sendall(request.encode("ascii"))
+        raw = b""
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            raw += chunk
+    finally:
+        sock.close()
+    header, _, body = raw.partition(b"\r\n\r\n")
+    lines = header.split(b"\r\n")
+    status_code = int(lines[0].split(b" ", 2)[1])
+    content_type = None
+    for line in lines[1:]:
+        name, sep, value = line.partition(b":")
+        if sep and name.strip().lower() == b"content-type":
+            content_type = value.strip().decode("latin-1")
+    return {"status": status_code, "body": body, "content_type": content_type}
