@@ -12,7 +12,7 @@ import hashlib
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, gettempdir
 
 from .assemble import LineAssembler
 from .bounds import BoundsError, clamp_int, format_module_rva
@@ -354,7 +354,10 @@ def run_synthetic_workflow(name: str = "successful_read") -> SyntheticWorkflowRe
     scenario = factory()
     try:
         identity = scenario.target.resolve(name=scenario.module)
-        with TemporaryDirectory(prefix="beehook-synthetic-") as temporary:
+        with TemporaryDirectory(
+            prefix="beehook-synthetic-",
+            dir=Path(gettempdir()).resolve(),
+        ) as temporary:
             rank = Path(temporary)
             _write_synthetic_profile(rank, scenario.expected_sha256)
             profile = select_profile(
