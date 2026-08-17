@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
 
 from beehook.audio.clip import ClipStore
 from beehook.audio.encode import EncodedClip

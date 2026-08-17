@@ -17,10 +17,9 @@ from __future__ import annotations
 
 import json
 
-import pytest
 
 from beehook.clock import FakeClock
-from beehook.egress import CoordinateTier, FrameResult, line_frame
+from beehook.egress import CoordinateTier, line_frame
 from beehook.geometry import SourceSpace, native_geometry
 from beehook.model import DecodedLine, GlyphMeasurement, StreamId
 

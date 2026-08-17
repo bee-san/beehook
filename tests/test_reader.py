@@ -21,8 +21,6 @@ frozen in ``docs/mages-ocrless-hook-analysis.md`` Stage 5.
 
 from __future__ import annotations
 
-import struct
-from pathlib import Path
 
 import pytest
 

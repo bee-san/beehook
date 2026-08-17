@@ -24,7 +24,7 @@ from beehook.agent_config import (
     compile_agent_config,
     compile_hook_descriptor,
 )
-from beehook.hookspec import Assembly, HookSpec, validate_hookspec
+from beehook.hookspec import HookSpec, validate_hookspec
 
 
 def _spec(**overrides) -> HookSpec:

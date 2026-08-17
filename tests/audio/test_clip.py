@@ -14,7 +14,6 @@ from pathlib import Path
 import pytest
 
 from beehook.audio.clip import (
-    ClipHttpResult,
     ClipState,
     ClipStore,
     audio_object,

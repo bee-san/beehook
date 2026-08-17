@@ -12,7 +12,6 @@ import struct
 import wave
 from pathlib import Path
 
-import pytest
 
 from beehook.audio.encode import (
     OPUS_BITRATE,
@@ -98,8 +97,6 @@ class TestDiskFull:
 
     def test_wav_write_out_of_space_returns_none_and_leaves_no_file(self, tmp_path, monkeypatch):
         encoder = ClipEncoder(session_dir=tmp_path, ffmpeg=None)
-
-        real_open = wave.open
 
         def full_disk_open(*args, **kwargs):
             raise OSError(28, "No space left on device")  # errno.ENOSPC

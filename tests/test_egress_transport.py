@@ -14,7 +14,6 @@ import time
 import pytest
 import beehook.egress as egress
 
-from beehook.clock import FakeClock
 from beehook.egress import (
     CoordinateTier,
     EgressConfig,

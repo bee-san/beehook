@@ -14,14 +14,12 @@ import struct
 import pytest
 
 from beehook.audio.capture import (
-    FORMAT_TIMEOUT_MS,
     MAX_RESPAWNS,
     AudioUnavailable,
-    HelperExit,
     HelperSupervisor,
     parse_format_line,
 )
-from beehook.audio.ring import AudioFormat, RingBuffer
+from beehook.audio.ring import AudioFormat
 from beehook.clock import FakeClock
 
 

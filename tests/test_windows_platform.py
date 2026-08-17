@@ -12,7 +12,6 @@ import importlib
 
 import pytest
 
-from beehook.platform import ExecutableIdentity, ProcessMemory, WindowMetrics
 from beehook.platform.base import PlatformError
 
 
