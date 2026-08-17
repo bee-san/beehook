@@ -84,7 +84,11 @@ private:
 };
 
 void fatal(const char* reason, HRESULT hr) {
-    std::fprintf(stderr, "%s\n", beehook::fatal_line(reason, static_cast<long>(hr)).c_str());
+    // HRESULT is a signed 32-bit LONG; reinterpret its bits as unsigned so a
+    // high-bit failure code renders identically to the frozen contract (and to
+    // args.h's portable tests) rather than as a negative number.
+    const unsigned long code = static_cast<unsigned long>(static_cast<std::uint32_t>(hr));
+    std::fprintf(stderr, "%s\n", beehook::fatal_line(reason, code).c_str());
     std::fflush(stderr);
 }
 

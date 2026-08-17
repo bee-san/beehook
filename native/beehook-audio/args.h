@@ -126,7 +126,11 @@ inline std::string log_line(const std::string& msg) {
 
 // A terminal fatal line carrying a machine reason and an optional HRESULT-like
 // code. The host classifies by exit code, not by parsing this — it is for humans.
-inline std::string fatal_line(const std::string& reason, long code) {
+// The code is a 32-bit HRESULT and is rendered as an *unsigned* value: `long` is
+// only 32 bits on LLP64 Windows, so a high-bit HRESULT (e.g. 0x88890004) would
+// otherwise print as a negative number there while printing positive on LP64
+// POSIX. Taking `unsigned long` makes the rendering identical on every platform.
+inline std::string fatal_line(const std::string& reason, unsigned long code) {
     std::string s = "{\"event\":\"fatal\",\"reason\":\"";
     s += reason;
     s += "\",\"code\":";

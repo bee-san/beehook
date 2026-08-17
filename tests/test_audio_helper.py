@@ -90,16 +90,19 @@ def test_portable_args_suite_passes(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(_cxx() is None, reason="no C++ compiler available on this runner")
 def test_main_compiles_cross_platform(tmp_path: Path) -> None:
-    """``main.cpp`` must build on a non-Windows runner via its ``_WIN32`` guard.
+    """``main.cpp`` must build in its non-Windows configuration on any runner.
 
     The WASAPI/COM capture is compiled only when ``_WIN32`` is defined; on every
     other platform the translation unit must still compile down to a tiny stub
     so ``compile with repository CI tooling`` holds on the Linux/mac CI runners.
+    We compile the *non-Windows* branch explicitly (``-U_WIN32``) so this proves
+    the stub even on a Windows runner whose compiler (e.g. MinGW) defines
+    ``_WIN32`` but lacks the Windows SDK's ``audioclientactivationparams.h``.
     """
     cxx = _cxx()
     assert cxx is not None  # narrowed by skipif
     binary = tmp_path / "beehook-audio"
-    build = _compile(cxx, _MAIN, binary)
+    build = _compile(cxx, _MAIN, binary, extra=("-U_WIN32",))
     assert build.returncode == 0, f"main.cpp failed to compile cross-platform:\n{build.stderr}"
 
 
@@ -114,7 +117,7 @@ def test_main_non_windows_reports_unsupported_os(tmp_path: Path) -> None:
     cxx = _cxx()
     assert cxx is not None  # narrowed by skipif
     binary = tmp_path / "beehook-audio"
-    build = _compile(cxx, _MAIN, binary)
+    build = _compile(cxx, _MAIN, binary, extra=("-U_WIN32",))
     assert build.returncode == 0, f"main.cpp failed to compile cross-platform:\n{build.stderr}"
 
     run = subprocess.run(

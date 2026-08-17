@@ -30,6 +30,7 @@ import hashlib
 import json
 import socket
 import struct
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -297,7 +298,20 @@ class EgressServer:
             return
         self._stop.clear()
         listener = socket.socket(socket.AF_INET6 if self.config.host == "::1" else socket.AF_INET)
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        # Socket-reuse semantics diverge by OS, and picking the wrong one is a
+        # real bug either way. On POSIX, SO_REUSEADDR only lets a *new* listener
+        # rebind a port left in TIME_WAIT by a closed one (needed for a clean
+        # restart) and still refuses a second bind to a *live* port. On Windows,
+        # SO_REUSEADDR instead behaves like POSIX SO_REUSEPORT: it lets two live
+        # sockets share the same port, so a port collision would silently
+        # succeed and two servers would fight over one loopback port. Use
+        # SO_EXCLUSIVEADDRUSE on Windows so a collision fails closed (raising
+        # EgressStartupError), and SO_REUSEADDR elsewhere for fast restarts.
+        if sys.platform.startswith("win"):
+            _SO_EXCLUSIVEADDRUSE = getattr(socket, "SO_EXCLUSIVEADDRUSE", -5)
+            listener.setsockopt(socket.SOL_SOCKET, _SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             listener.bind((self.config.host, self.config.port))
             listener.listen()
