@@ -199,7 +199,19 @@ class RingBuffer:
 
     def frame_at(self, t_ms: float) -> int:
         """Map a wall-clock millisecond to an absolute frame index, clamped."""
-        raw = self._anchor_frames + round((t_ms - self._anchor_ms) * self._fmt.rate / 1000.0)
+        return self._clamp_frame(self.project_frame(t_ms))
+
+    def project_frame(self, t_ms: float) -> int:
+        """Map a wall-clock millisecond to an absolute frame index, unclamped.
+
+        Used by the cut trigger, which must compare a *future* target frame for
+        ``end`` against ``frames_written`` — clamping to the live span there
+        would make the trigger fire the moment the target passes ``end`` even
+        before ``tail_pad`` has filled.
+        """
+        return self._anchor_frames + round((t_ms - self._anchor_ms) * self._fmt.rate / 1000.0)
+
+    def _clamp_frame(self, raw: int) -> int:
         lo, hi = self.live_span()
         return max(lo, min(raw, hi))
 
