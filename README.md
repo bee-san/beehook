@@ -1,5 +1,7 @@
 # beehook
 
+[![Discord](https://img.shields.io/discord/754001738184392704?logo=discord&label=Discord)](https://discord.skerritt.blog)
+
 A host-side core for an OCRless text hooker for Windows visual novels. Live target acquisition is
 not implemented in this build.
 
