@@ -67,6 +67,9 @@ jobs:
         with:
           name: dist
           path: dist/*
+          # Private repo: artifacts count against the account's shared storage quota by the hour.
+          # A CI build is only needed for a few days (the default is 90).
+          retention-days: 7
 
   native-audio:
     name: native audio helper (CMake/CTest)
